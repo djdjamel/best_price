@@ -1,224 +1,145 @@
-# Todo — BestPrice (Comparateur Fournisseurs & Meilleur Prix d'Achat XpertPharm5)
+# Todo — BestPrice (Comparateur Fournisseurs & Aide à l'Achat XpertPharm5)
 
-## Règles métier validées
-- **Source BDD** : `C:/Users/acer/claude/confuser/bdd2.txt` (`XPERTPHARM5_7091_BOURENANE_RE`, repli auto sur `localhost\SQLEXPRESS` si l'hôte distant n'est pas joignable).
+## Règles métier fondamentales (invariantes)
+- **Source SQL Server** : lecture de `bdd2.txt` (`XPERTPHARM5_7091_BOURENANE_RE`, `READ UNCOMMITTED`, cache de connexion et repli automatique local si l'hôte distant est hors ligne).
 - **Périmètre des achats nettoyé** :
-  - `ACH_DOCUMENT.TYPE_DOC IN ('FF', 'LF')` et `STATUS_DOC = '12'` (clôturés uniquement, hors avoirs/retours `AF`/`RF`).
+  - `ACH_DOCUMENT.TYPE_DOC IN ('FF', 'LF')` et `STATUS_DOC = '12'` (documents clôturés uniquement, hors avoirs/retours `AF`/`RF`).
   - Exclusion des échanges inter-pharmacies et dépôts (`ISNULL(CODE_MOTIF, '') NOT IN ('ES02', 'ML01', 'ES04')`).
-  - Exclusion du tiers technique `CFXPERTARRIVAGE` (`ARRIVAGE`).
-  - Filtre par défaut sur les vrais fournisseurs (`TRS_TIERS.CODE_TYPE = 'F'`), avec option pour inclure les confrères (`CF`).
-  - Exclusion des dons purs isolés (`SUM(QUANTITE - QTE_BONUS) <= 0` ou montant payé `<= 0`).
-- **Formule stricte du prix d'achat (sans `MT_RISTOURNE_FACT` ni `COUT_ACHAT`)** :
-  - Regroupement préalable par `(CODE_DOC, CODE_PRODUIT)` pour fusionner d'éventuelles lignes 100 % UG séparées sur un même document.
-  - `QUANTITE` dans `ACH_DOCUMENT_DETAIL` = quantité totale reçue (`Qté payée + QTE_BONUS`).
-  - `QTE_PAYEE = SUM(QUANTITE - QTE_BONUS)` ; `QTE_TOTALE = SUM(QUANTITE)` ; `QTE_UG = SUM(QTE_BONUS)`.
-  - `MONTANT_BRUT_LIGNE = SUM(PRIX_UNITAIRE * (QUANTITE - QTE_BONUS))`.
-  - **`PRIX_EFFECTIF = MONTANT_BRUT_LIGNE / QTE_TOTALE`** (équivalent à `PRIX_UNITAIRE * (QUANTITE - QTE_BONUS) / QUANTITE`).
+  - Exclusion du tiers technique `CFXPERTARRIVAGE`.
+  - Filtre par défaut sur les fournisseurs (`TRS_TIERS.CODE_TYPE = 'F'`), option `Inclure CF` pour inclure les confrères (`CF`).
+  - Exclusion des lignes sans quantité payée ou à montant net `<= 0`.
+- **Calcul strict du prix net réel** :
+  - **Aucune utilisation** de `MT_RISTOURNE_FACT` (remise pied de facture) ni de `COUT_ACHAT`.
+  - **Aucune utilisation** de `ACH_RECLAMATIONS*` ni de `ACH_MANQUANTS`.
+  - Regroupement préalable par `(CODE_DOC, CODE_PRODUIT)`.
+  - Dans `ACH_DOCUMENT_DETAIL`, `QUANTITE` = quantité totale reçue (`Payée + QTE_BONUS`).
+  - `PRIX_EFFECTIF = (SUM(PRIX_UNITAIRE * (QUANTITE - QTE_BONUS)) - SUM(MT_RISTOURNE)) / SUM(QUANTITE)`.
+- **Interdiction absolue** de code simulé, partiel ou de données mockées.
 
 ---
 
-## Plan d'implémentation
+## Historique réalisé & vérifié (Phases 1 & 2)
 
-### Étape 1 — Initialisation du projet & Connexion SQL Server
-- [x] 1.1 Créer l'arborescence minimale de `best_price/` (`requirements.txt`, `database/`, `ui/`, `workers/`)
-- [x] 1.2 Implémenter `best_price/database/connection.py` : lecture de `../bdd2.txt`, connexion `pyodbc` en lecture seule (`READ UNCOMMITTED`), repli automatique sur `localhost\SQLEXPRESS` si le serveur nominal est hors ligne, test et surcharge possible de la connexion
-
-### Étape 2 — Moteur SQL de comparaison des prix fournisseurs
-- [x] 2.1 Implémenter `best_price/database/queries.py` — fonction `get_date_bounds()` : récupère `MIN(DATE_DOC)` et `MAX(DATE_DOC)` des achats valides pour ancrer les périodes glissantes (6 / 12 / 24 mois) sur la dernière activité réelle de la base
-- [x] 2.2 Implémenter dans `queries.py` la CTE commune des achats nettoyés et regroupés par `(CODE_DOC, CODE_PRODUIT)` calculant `QTE_TOTALE`, `QTE_PAYEE`, `QTE_UG`, `PU_BRUT`, `PRIX_EFFECTIF`, `PPA`, et `MOIS_PEREMPTION`
-- [x] 2.3 Implémenter `get_global_comparison(date_debut, date_fin, include_cf, only_multi)` : synthèse de tous les produits (Stock actuel, Nb fournisseurs, Meilleur fournisseur au PMP + prix, Meilleur prix Min + fournisseur + palier `Qté/UG`, Dernier fournisseur + dernier prix + date, Écart Dernier vs Meilleur en DA et %, Économie potentielle sur la période)
-- [x] 2.4 Implémenter `get_product_suppliers(code_produit, date_debut, date_fin, include_cf)` : classement complet des fournisseurs pour un produit donné (Rang, PMP effectif, Min effectif + palier `Qté/UG` associé, Dernier prix + date, PU brut moyen hors UG, % UG moyen, % gain sous PPA, Nb achats, Qté totale & UG reçues, Péremption moyenne en mois, Écart vs N°1)
-- [x] 2.5 Implémenter `get_product_history(code_produit, date_debut, date_fin, include_cf, code_tiers=None)` : historique chronologique détaillé de tous les BL/Factures du produit avec recalcul ligne par ligne
-- [x] 2.6 Vérifier les requêtes directement sur `XPERTPHARM5_7091_BOURENANE_RE` avec des cas réels avec et sans `QTE_BONUS`
-
-### Étape 3 — Exécution asynchrone & Export Excel
-- [x] 3.1 Implémenter `best_price/workers/query_worker.py` (`QThread` léger) pour exécuter les requêtes SQL sans jamais figer l'interface
-- [x] 3.2 Implémenter `best_price/export_excel.py` (`openpyxl`) : export propre en `.xlsx` (feuille synthèse globale ou fiche produit multi-tableaux avec mise en forme et auto-largeur des colonnes)
-
-### Étape 4 — Interface graphique interactive (`PyQt6`)
-- [x] 4.1 Implémenter `best_price/ui/theme.py` : thème sombre lisible (cohérent avec `xpertperf`), badges couleurs (vert = meilleur fournisseur, orange/rouge = surcoût ou péremption courte `< 6 mois`) et dialogue de configuration BDD
-- [x] 4.2 Implémenter `best_price/ui/tab_product.py` (**Onglet 1 — Recherche & Fiche Produit**) :
-  - Liste/recherche instantanée de produits à gauche (désignation, code produit, code-barres)
-  - 4 cartes KPI en haut (Meilleur Fournisseur PMP, Record Prix Min + palier UG, Dernier Achat & écart, Stock actuel & PPA)
-  - Tableau comparatif des fournisseurs classés du moins cher au plus cher (clic sur un fournisseur = filtre l'historique)
-  - Tableau de l'historique détaillé des achats (Date, N° Doc, Fournisseur, Qté Totale, Payée, Bonus UG, % UG, PU Brut, Prix Effectif, PPA, Péremption)
-- [x] 4.3 Implémenter `best_price/ui/tab_global.py` (**Onglet 2 — Synthèse Globale & Opportunités d'Économies**) :
-  - Filtres rapides : recherche texte, *"Multi-fournisseurs uniquement (≥ 2)"*, *"Dernier achat plus cher que le meilleur fournisseur"*
-  - Cartes KPI globales (Nb produits comparés, Nb produits avec surcoût au dernier achat, Économie potentielle totale en DA)
-  - Grand tableau triable de tous les produits + **double-clic** sur une ligne pour basculer directement sur sa fiche détaillée dans l'Onglet 1
-- [x] 4.4 Implémenter `best_price/ui/main_window.py` et `best_price/main.py` : barre supérieure commune (statut BDD, sélecteur de période `6m / 12m / 24m / Tout / Dates libres`, option `Inclure CF`, bouton `Actualiser`, bouton `Exporter Excel`)
-
-### Étape 5 — Vérification finale & Révision
-- [x] 5.1 Tester le lancement complet de `best_price/main.py`, la cohérence des calculs SQL sur plusieurs produits réels (avec bonus UG, lignes gratuites séparées, mono et multi-fournisseurs) et l'export Excel
-- [x] 5.2 Mettre à jour la section `## Révision` dans `best_price/todo.md`
+- [x] **Phase 1 — Socle SQL, moteur comparatif UG, PyQt6 asynchrone & Export Excel**
+  - Connexion `pyodbc` + `QueryWorker`, comparatif global et fiche produit, modèles virtuels `QTableView` anti-blocage, export `.xlsx`.
+  - Non-régression SQL vérifiée : `09978` (`2021LFBR/4754/21`) = `353,75 DA` ; `EA2355` (`2021LFBR/3427/21`) = `60,2245 DA`.
+- [x] **Phase 2 — Valeur ajoutée métier & exécutable autonome**
+  - Désignation complète via `dbo.GET_DESIGNATION_PRODUIT`, détection/exclusion optionnelle des prix suspects (`< 1 DA`, remise ligne `>= 50 %`, écart `×5` vs médiane calculée via `ROW_NUMBER()` compatible SQL Server `compatibility_level = 100`).
+  - Rotation des ventes réelles (`VTE_VENTE`, `VC`, `TYPE_VALIDATION NOT IN (0, 9)`, net de `QTE_RETOUR`), couverture en jours et marge sur dernier `PPA`.
+  - Onglets *Alertes Prix*, *Vue Fournisseurs* (score 0–100 paramétrable), *Liste d'Achat* (persistée en JSON + export bons de commande multi-feuilles), graphique `matplotlib` et simulateur de paliers UG.
+  - Exécutable autonome `dist/BestPrice/BestPrice.exe` validé via `--selftest` (`EXIT CODE: 0`).
 
 ---
 
-## Révision
+## Phase 3 — Plan d'implémentation : Lisibilité Interface, Chiffres, Code & Documentation (TERMINÉE & VÉRIFIÉE)
 
-### Fichiers créés dans `best_price/`
-- `best_price/requirements.txt` — dépendances (`PyQt6`, `pyodbc`, `openpyxl`).
-- `best_price/database/connection.py` — lecture de `../bdd2.txt`, connexion `pyodbc` en `READ UNCOMMITTED`, repli automatique sur `localhost\SQLEXPRESS` / `localhost\SQLXPERT2019` si le serveur nominal est hors ligne, test et modification via dialogue UI.
-- `best_price/database/queries.py` — moteur SQL d'analyse (`get_date_bounds`, `get_global_comparison`, `get_product_info`, `get_product_suppliers`, `get_product_history`).
-- `best_price/workers/query_worker.py` — exécution des requêtes SQL sur `QThread`.
-- `best_price/export_excel.py` — génération `.xlsx` (`export_global_excel`, `export_product_excel`).
-- `best_price/ui/theme.py` — thème QSS sombre, `KpiCard`, `NumericTableItem`, `DbConfigDialog`.
-- `best_price/ui/tab_product.py` — Onglet 1 : recherche produit, 4 cartes KPI, tableau comparatif des fournisseurs et historique détaillé des achats.
-- `best_price/ui/tab_global.py` — Onglet 2 : synthèse globale multi-fournisseurs, détection des surcoûts au dernier achat et économie potentielle.
-- `best_price/ui/main_window.py` & `best_price/main.py` — fenêtre principale et point d'entrée.
+> Objectif : résoudre **l'intégralité** des problèmes relevés lors de l'audit du dossier/code source (9 points) et de l'audit ergonomique de l'interface et des chiffres affichés (15 points), avec des modifications simples, modulaires et vérifiées à 100 % sur la vraie base SQL Server.
 
-### Résultats des vérifications (sur `XPERTPHARM5_7091_BOURENANE_RE`)
-- **Connexion & bornes** : connexion en repli local sur `localhost\SQLEXPRESS` vers `XPERTPHARM5_7091_BOURENANE_RE` (`min_date = 2001-10-18`, `max_date = 2026-04-01`, `7 614` documents et `5 943` produits nettoyés).
-- **12 derniers mois (`01/04/2025` → `01/04/2026`)** : `2 969` produits achetés dont `1 440` multi-fournisseurs (≥ 2 fournisseurs), `418` produits dont le dernier achat dépasse le meilleur PMP de plus de 1 %, aucun `CFXPERTARRIVAGE`, aucun prix `<= 0`.
-- **Calculs UG vérifiés** :
-  - Produit `09978` sur `2021LFBR/4754/21` (`QUANTITE=10`, `QTE_BONUS=5`, `PRIX_UNITAIRE=707.50`) → `PRIX_EFFECTIF = 353.75 DA` (sans `MT_RISTOURNE_FACT` ni `COUT_ACHAT`).
-  - Produit `EA2355` sur `2021LFBR/3427/21` (2 lignes fusionnées : `62 × 64.11` + `4` UG gratuites) → `QTE_TOTALE=66`, `QTE_PAYEE=62`, `QTE_UG=4`, `PRIX_EFFECTIF=60.2245 DA`.
-- **Export Excel & Interface PyQt6** : génération `.xlsx` vérifiée avec `openpyxl` (`Synthèse Globale` et fiche `Comparatif Fournisseurs` + `Historique Achats`) ; démarrage `MainWindow` en `QT_QPA_PLATFORM=offscreen`, chargement complet des deux onglets, filtrage surcoût et navigation Onglet 2 → Onglet 1 vérifiés sans erreur (`EXIT CODE: 0`).
-- **Améliorations UX (Onglet 1 & Onglet 2)** :
-  - `ui/tab_product.py` & `ui/main_window.py` : le double-clic dans l'onglet 2 remplit désormais la zone de recherche à gauche (`ed_search`) avec la désignation du produit (et décoche `chk_only_multi_left` si le produit n'a qu'un seul fournisseur).
-  - `ui/tab_global.py` : toutes les colonnes passent en mode `QHeaderView.ResizeMode.Interactive` avec largeurs initiales calculées au premier rendu (`_columns_initialized`) afin de pouvoir redimensionner librement chaque colonne (notamment `Désignation`) tout en conservant ces largeurs lors des filtrages. Vérifié en mode offscreen (`init=360, resized=450, after_filter=450`, double-clic `EXIT CODE: 0`).
-- **Optimisation anti-blocage UI** :
-  - `database/connection.py` : ajout du cache `.conn_cache.json` par `(hostname, server, database)` pour éviter l'attente réseau sur un serveur distant injoignable dès le 2ᵉ démarrage (`4.994 s` → `0.000 s`).
-  - `ui/tab_global.py` & `ui/tab_product.py` (`+ ui/theme.py`) : remplacement de `QTableWidget` par `QTableView` + modèles virtuels (`GlobalTableModel`, `CatalogTableModel`) et debounce de `120 ms` sur la recherche — le remplissage UI passe de `~2.0–5.5 s` à `~0.001 s` (`2 969` et `5 943` lignes).
-  - `ui/main_window.py` : fusion du chargement initial en un seul `QueryWorker`, gestion non bloquante des workers remplacés (`_retired_workers`) et ajout d'une barre de progression indéterminée dans la barre de statut (`MainWindow` chargée en `1.31 s` en mode offscreen, `EXIT CODE: 0`).
+### Étape 1 — Formatage des chiffres, vocabulaire officine & seuils centralisés
+- [x] 1.1 **Centraliser tous les seuils codés en dur (`settings.py` & `ui/settings_dialog.py`)** :
+  - Ajouter dans `settings.DEFAULTS` les seuils visuels et métier (`thresholds/surcout_min_pct = 1.0`, `thresholds/surcout_fort_pct = 5.0`, `thresholds/couverture_alerte_j = 15.0`, `thresholds/peremption_alerte_mois = 6.0`, `thresholds/cv_stable_pct = 5.0`, `thresholds/cv_variable_pct = 12.0`).
+  - Exposer ces seuils dans un groupe dédié de `SettingsDialog` avec réinitialisation par défaut.
+- [x] 1.2 **Extraire le dialogue SQL hors du fichier de thème (`ui/db_config_dialog.py`)** :
+  - Déplacer `DbConfigDialog` de `ui/theme.py` vers `ui/db_config_dialog.py` pour que `ui/theme.py` ne contienne que le style QSS, la palette, `KpiCard` et les fonctions de formatage.
+- [x] 1.3 **Refondre le formatage numérique et métier en français clair (`ui/theme.py`)** :
+  - Utiliser l'espace pour les milliers et la **virgule française (`,`)** pour les décimales.
+  - Retirer la répétition de `" DA"` dans toutes les cellules de tableaux (mettre `(DA)` uniquement dans les en-têtes de colonnes ; conserver `" DA"` sur les cartes KPI).
+  - `fmt_price(val)` : **2 décimales** (`353,75`) pour tous les prix unitaires et écarts unitaires.
+  - `fmt_amount(val)` : **0 décimale** pour les montants globaux et économies `>= 1 000 DA` (ou centimes nuls, ex. `48 320`), 2 décimales en dessous (montant exact au centime affiché en info-bulle).
+  - `fmt_palier(qte_totale, ug)` : notation commerciale officine **`10 + 2 UG`** (`payées + gratuites`, où `payées = qte_totale - ug`) au lieu de `"12 (dont 2 UG)"`, avec détail complet en info-bulle.
+  - `fmt_stability(cv_pct)` : remplacer l'indicateur brut `Stab. CV %` par un libellé explicite **`Stable`** / **`Variable`** / **`Instable`** (avec `CV = X,X %` au survol).
+  - `fmt_marge_ppa(pct, ppa)` : unifier partout le calcul `(PPA - Prix) / PPA` sous le nom **`Marge / PPA (%)`** (et indiquer clairement `—` + info-bulle `"Hors PPA (PPA = 0)"` quand `PPA <= 0`).
 
+### Étape 2 — Factorisation UI & Workers (suppression des duplications et menu « Colonnes ▾ »)
+- [x] 2.1 **Factoriser la gestion des threads SQL (`workers/query_worker.py`)** :
+  - Ajouter la classe `WorkerRunner` gérant en un seul endroit le lancement, le remplacement sans blocage (`retire`) et l'arrêt propre (`shutdown`) des `QueryWorker`, et remplacer le code dupliqué `_retired_workers` dans `main_window.py`, `tab_product.py` et `tab_order.py`.
+- [x] 2.2 **Créer un modèle déclaratif commun et un sélecteur de colonnes (`ui/widgets/table_helpers.py`)** :
+  - Implémenter `ColumnSpec` + `SpecTableModel(QAbstractTableModel)` pour supprimer la répétition des modèles de tableaux dans les onglets et convertir les grilles de consultation (`tbl_suppliers`, `tbl_history`) en `QTableView` homogènes.
+  - Implémenter `attach_column_chooser(button, table_view, columns, settings_key)` générant un bouton **`Colonnes ▾`** (menu à cases à cocher persisté dans `settings.ini` + action *"Réinitialiser les colonnes par défaut"*) sur tous les grands tableaux.
 
----
+### Étape 3 — Découpage de `database/` & qualification réelle de la « Nature de l'écart »
+- [x] 3.1 **Découper `database/queries.py` (821 lignes) en modules courts et lisibles** :
+  - `database/core.py` : utilitaires de conversion, `months_back`, désignation `GET_DESIGNATION_PRODUIT`, CTE matérialisée `#AchatsDoc` et `get_date_bounds`.
+  - `database/global_queries.py` : `get_sales_rotation`, `get_global_comparison` et `get_global_view`.
+  - `database/product_queries.py` : `get_product_info`, `get_product_suppliers`, `get_product_history` et `get_purchase_rows`.
+  - `database/alert_supplier_queries.py` : `get_suspects`, `get_price_hausses`, `get_supplier_product_stats` et `get_supplier_activity`.
+  - Conserver `database/queries.py` comme façade publique ré-exportant les fonctions pour préserver tous les imports existants.
+- [x] 3.2 **Qualifier la vraie nature des surcoûts dans `get_global_comparison` (`NATURE_ECART`)** :
+  - Remonter depuis `FournStats` (zéro requête supplémentaire) `BEST_PCT_UG`, `BEST_QTE_MOY` et `BEST_MAX_PPA` du meilleur fournisseur.
+  - Classifier chaque produit pour éviter les faux positifs d'interprétation :
+    - **`Aligné / N°1`** : écart dernier prix vs meilleur prix moyen `<= seuil surcoût`.
+    - **`Hausse PPA`** : `LAST_PPA > BEST_MAX_PPA * 1.01` (hausse du prix réglementé/référence).
+    - **`Effet palier UG`** : le meilleur prix reposait sur un bonus UG (`BEST_PCT_UG > 0`) obtenu sur une quantité sensiblement supérieure au dernier achat (`LAST_UG == 0` ou `BEST_QTE_MOY >= 1.5 * LAST_QTE`).
+    - **`Surcoût direct`** : surcoût réel à conditions comparables (priorité d'action).
 
-# Phase 2 — Valeur ajoutée (PLAN À VALIDER — aucune ligne de code écrite)
+### Étape 4 — Refonte ergonomique des 5 écrans (zéro débordement sur 1600 px & parcours clair)
+- [x] 4.1 **Parcours d'ouverture, compteur Liste d'Achat & découplage inter-onglets (`ui/main_window.py`)** :
+  - Ouvrir l'application par défaut sur **`1. Synthèse Globale`** (où sont les économies à faire), puis **`2. Fiche Produit`**, **`3. Alertes Prix`**, **`4. Vue Fournisseurs`**, **`5. Liste d'Achat (N)`** (raccourcis `Ctrl+1..5` alignés).
+  - Connecter un signal `count_changed(int)` de `TabOrder` pour afficher en permanence le compteur dynamique **`5. Liste d'Achat (N)`** sur l'onglet et un retour visuel immédiat lors d'un ajout.
+  - Remplacer tous les appels à des attributs privés entre onglets (`_current_info`, `_on_add_default_order`, `_model`, etc.) par des méthodes publiques explicites.
+- [x] 4.2 **Onglet 1 — Synthèse Globale lisible sans scroll horizontal (`ui/tab_global.py`)** :
+  - **11 colonnes visibles par défaut** (~1 430 px, tenant intégralement sur un écran 1600 px avec les écarts et économies immédiatement visibles) : `Désignation`, `Stock`, `Couv. (j)`, `Fourn.`, `Dernier Fourn.`, `Dernier prix (DA)`, `Meilleur Fourn.`, `Meilleur prix moy. (DA)`, `Écart (%)`, `Nature écart`, `Économie pot. (DA)`.
+  - **8 colonnes secondaires via le menu `Colonnes ▾`** : `Code`, `Labo`, `Vente pér.`, `Marge / PPA dern.`, `Marge / PPA meill.`, `Record min (Palier)`, `Date dernier`, `Écart (DA)`.
+  - Remplacer la simple case *"Dernier > Meilleur PMP"* par un filtre d'écart explicite : `Tous les produits` / `Tous les surcoûts` / `Surcoûts directs uniquement (hors palier UG & hausse PPA)`.
+  - Sur le filtre `Famille`, afficher le nombre de produits réellement couverts (`Toutes familles (X renseignés)`) et masquer automatiquement la liste déroulante si aucune famille n'est renseignée.
+- [x] 4.3 **Onglet 2 — Fiche Produit découpée, tableaux allégés & graphique enrichi (`ui/tab_product.py`, `ui/widgets/simulator_panel.py`, `ui/widgets/price_chart.py`)** :
+  - Extraire le simulateur de quantité dans `ui/widgets/simulator_panel.py` pour alléger `tab_product.py`.
+  - Passer `tbl_suppliers` et `tbl_history` sur `QTableView` + `SpecTableModel` + bouton **`Colonnes ▾`** :
+    - *Comparatif fournisseurs* : 10 colonnes essentielles visibles d'un coup dans le panneau droit (`Rang`, `Fournisseur`, `Score /100 ⓘ`, `Prix moyen net (DA)`, `Écart vs N°1`, `Dernier prix (DA)`, `Date dernier`, `Meilleur min (DA)`, `Palier min`, `% UG moy.`, `Marge / PPA (%)`) ; 4 colonnes secondaires dans `Colonnes ▾` (`Prix facturé moy. (DA)`, `Achats`, `Volume reçu`, `Péremp. moy.`) + bandeau de détail du score au clic.
+    - *Historique des achats* : 9 colonnes visibles d'un coup (`Date`, `N° Doc`, `Fournisseur`, `Qté (Payée + UG)`, `% UG`, `Prix facturé (DA)`, `Prix net réel (DA)`, `PPA (DA)`, `Péremption`, `Statut`) ; colonnes techniques (`Type`, `Qté reçue`, `Durée (mois)`, `Rist. / TVA`) dans `Colonnes ▾`.
+  - Dans `PriceChartWidget` : ajouter la **ligne horizontale pointillée du dernier PPA** (si `PPA > 0`) et un marqueur distinctif sur les achats incluant des **bonus UG**.
+- [x] 4.4 **Onglet 3 — Alertes Prix séparé en deux vues dédiées (`ui/tab_alerts.py`)** :
+  - Séparer l'onglet en **2 sous-onglets clairs avec compteurs** (chacun avec sa propre grille `SpecTableModel` et ses en-têtes sans double sens) :
+    1. **`Hausses fournisseurs (N)`** : `Date`, `Désignation`, `Fournisseur`, `N° Doc`, `Ancien prix net (DA)`, `Date ancien`, `Nouveau prix net (DA)`, `Hausse (%)`, `Écart unitaire (DA)`.
+    2. **`Anomalies / Prix suspects (M)`** : `Date`, `Désignation`, `Fournisseur`, `N° Doc`, `Qté (Payée + UG)`, `Prix facturé (DA)`, `Prix net réel (DA)`, `Médiane produit (DA)`, `Motif anomalie`.
+- [x] 4.5 **Onglet 4 — Vue Fournisseurs clarifiée & décomposition visible du score (`ui/tab_suppliers.py`)** :
+  - **10 colonnes métier visibles par défaut** : `Rang`, `Score /100 ⓘ`, `Fournisseur`, `Produits`, `% Moins cher`, `Écart moy.`, `Montant achats (DA)`, `% UG moy.`, `Péremp. moy.`, `Régularité prix`, `Dernier achat` (colonnes techniques `Multi-fourn.`, `Nb N°1`, `CV prix (%)`, `Mois actifs` dans `Colonnes ▾`).
+  - Ajouter un **bandeau permanent de détail du score** affichant en clair les 5 sous-scores (`Prix`, `Péremption`, `Bonus UG`, `Régularité`, `Stabilité`) dès qu'un fournisseur est sélectionné dans le tableau.
+- [x] 4.6 **Onglet 5 — Liste d'Achat harmonisée (`ui/tab_order.py`)** :
+  - Aligner les libellés (`PU net estimé (DA)`, `Total ligne (DA)`, paliers `10 + 2 UG`), le formatage français des montants, le signal `count_changed(int)` et les accesseurs publics.
 
-> Règle absolue : **aucun code simulé / mocké / données factices**. Toutes les fonctions lisent la vraie base SQL Server (`XPERTPHARM5_7091_BOURENANE_RE`) et chaque étape est vérifiée contre des chiffres recalculés directement en SQL.
-> Exclusion confirmée par l'utilisateur : **réclamations (`ACH_RECLAMATIONS*`) et manquants (`ACH_MANQUANTS`) ne sont pas utilisés.**
+### Étape 5 — Harmonisation des exports Excel (`export_excel.py`)
+- [x] 5.1 Aligner tous les en-têtes Excel sur le vocabulaire officine (`Prix facturé`, `Prix net réel`, `Prix moyen net`, `Marge / PPA (%)`, `Nature écart`, paliers `10 + 2 UG`) et séparer `export_alerts_excel` en **2 feuilles distinctes** (`Hausses Fournisseurs` et `Prix Suspects`).
 
-## Constats mesurés sur la base (ils corrigent certaines propositions initiales)
+### Étape 6 — Documentation complète du projet
+- [x] 6.1 Créer `best_price/README.md` : présentation métier, guide des 5 onglets et raccourcis, installation Python, configuration `bdd2.txt` + repli SQL Server, lancement, `--selftest`, build `.exe` PyInstaller et architecture des dossiers.
+- [x] 6.2 Créer `best_price/REGLES_METIER.md` : référence unique de toutes les formules et règles XpertPharm5 (périmètre nettoyé, `QUANTITE = Payée + UG`, formule du prix net réel, exemples réels vérifiés, détection des suspects, classification `Nature écart`, rotation des ventes `VC`, simulateur et lien vers `METHODE_SCORE_FOURNISSEUR.md`).
 
-| Constat | Mesure | Conséquence sur le plan |
-|---|---|---|
-| Remise ligne `TAUX_RISTOURNE` sur le périmètre valide (FF/LF, statut 12, fournisseurs `F`) | **5 lignes sur 45 570** (les ~608 vus avant incluaient avoirs/retours). Taux 16,67 % (4 lignes) et **83,33 %** (`EA2699`). `MT_RISTOURNE = MT_HT × taux / 100` sans aucune incohérence, `MT_HT = PU × (QUANTITE − QTE_BONUS)` exact sur 49 320 lignes | On l'intègre (`MT_RISTOURNE` stocké) pour être exact, mais l'impact réel est quasi nul ; un taux ≥ 50 % est signalé « suspect » |
-| `QTE_RECUE` < `QUANTITE` | **1 seule ligne** sur 49 320 | Critère « écart de livraison » **abandonné** (aucun signal) |
-| `STOCK_MIN` renseigné | **20 produits sur 9 929** ; `QTE_REAPPRO` = 0 partout | La quantité à commander se base sur la **rotation des ventes réelles**, pas sur `STOCK_MIN` (utilisé seulement comme plancher quand > 0) |
-| Ventes disponibles | `VTE_VENTE` du 2020-05-19 au 2026-04-01 ; 12 mois (2025-04-01 → 2026-04-01) = **3 387 produits vendus, 117 488 unités nettes** (`VC`, `TYPE_VALIDATION NOT IN (0,9)`, moins `QTE_RETOUR`) | Chiffres de référence pour valider la requête de rotation |
-| `STK_PRODUITS.PPA` | **0 sur tous les produits** (SHP renseigné sur 1 853) | La marge s'appuie sur le `PPA` du dernier achat (`ACH_DOCUMENT_DETAIL.PPA`, renseigné à 100 %) |
-| Péremption à réception | `DATE_PEREMPTION` renseignée sur **94,5 %** des lignes | Score péremption : poids renormalisé quand la donnée manque |
-| Prix aberrants | **67 lignes** avec `PRIX_UNITAIRE` entre 0 et 1 DA (ex. 0,01 DA) | Elles faussent le « meilleur prix » → détection + exclusion optionnelle (activée par défaut) |
-| Familles / labos | Famille renseignée sur 602 produits, labo sur 2 335 (jointures `BSE_PRODUIT_FAMILLE.CODE`, `BSE_PRODUIT_LABO.CODE` valides) | Filtres labo et famille inclus (famille peu couverte, à signaler dans l'UI) |
-| Versions | SQL Server local 12.0 (2014), cible 2019 | `PERCENTILE_CONT … OVER`, `LAG`, `ROW_NUMBER` OK ; pas de `STRING_AGG` |
-| Graphiques | `matplotlib` OK, `PyQt6.QtCharts` **absent**, `PyInstaller` OK | Graphique via `matplotlib` (backend `qtagg`) |
-
-## Décisions à valider avant de coder
-
-1. **Remise ligne** : incluse dans le prix effectif ; taux ≥ 50 % = ligne suspecte.
-2. **Règles « prix suspect »** : (a) prix effectif < 1 DA ; (b) taux de remise ligne ≥ 50 % ; (c) prix effectif > 5× ou < 1/5 de la médiane du produit sur la période (règle (c) seulement si ≥ 3 achats). Case « Exclure les prix suspects » cochée par défaut (globale, dans la barre du haut).
-3. **Score fournisseur** (poids par défaut, modifiables dans un dialogue) : prix 50 % · péremption 20 % · taux UG 10 % · régularité 10 % · stabilité des prix 10 %.
-4. **Définition des ventes** : `VTE_VENTE.TYPE_VENTE='VC'`, `TYPE_VALIDATION NOT IN (0,9)`, quantité nette = `QUANTITE − QTE_RETOUR` ; `BL`, `VM`, `PR`… exclus (comme dans `xpertperf`).
-5. **Couverture cible par défaut** pour la liste d'achat : 30 jours (modifiable).
-6. **Hypothèse du simulateur** : un palier (Qté, UG) observé chez un fournisseur est considéré atteignable pour toute quantité ≥ à ce palier (conditions réellement obtenues, non contractuelles). Affiché dans l'UI.
-
-## Architecture cible (onglets et fichiers)
-
-Onglets : `1 Fiche Produit` · `2 Synthèse Globale` · **`3 Alertes prix`** · **`4 Vue Fournisseurs`** · **`5 Liste d'achat`**.
-
-Nouveaux fichiers : `settings.py`, `analytics/__init__.py`, `analytics/scoring.py`, `analytics/simulator.py`, `analytics/order_calc.py`, `ui/tab_alerts.py`, `ui/tab_suppliers.py`, `ui/tab_order.py`, `ui/widgets/price_chart.py`, `ui/settings_dialog.py`, `best_price.spec`, `METHODE_SCORE_FOURNISSEUR.md`.
-Fichiers modifiés : `database/connection.py`, `database/queries.py`, `export_excel.py`, `ui/main_window.py`, `ui/tab_product.py`, `ui/tab_global.py`, `ui/theme.py`, `main.py`, `requirements.txt`.
-
-## Étapes d'implémentation
-
-### Étape A — Socle commun
-- [x] A1 `settings.py` : enveloppe `QSettings` (format INI dans le dossier utilisateur `AppData`) avec lecture/écriture typées + clés centralisées
-- [x] A2 `connection.py` + `paths.py` : ordre de recherche de `bdd2.txt` (variable d'env, à côté de l'exécutable, parents, CWD) et déplacement de `conn_cache.json` dans `AppData/BestPrice` (compatibilité `.exe` installé dans un dossier non inscriptible)
-- [x] A3 `requirements.txt` : ajout de `matplotlib>=3.8.0`
-- [x] A4 `queries.py` — CTE `#AchatsDoc` : prix effectif **net de la remise ligne** `(SUM(PU×(QUANTITE−QTE_BONUS)) − SUM(MT_RISTOURNE)) / SUM(QUANTITE)`, champs `TAUX_RIST`, `MONTANT_BRUT`, et colonnes `SUSPECT` / `MOTIF_SUSPECT` (médiane calculée via `ROW_NUMBER()` compatible SQL Server `compatibility_level = 100`) ; paramètre `exclude_suspects` appliqué aux agrégations (jamais à l'historique, qui montre tout avec l'indicateur)
-- [x] A5 Barre du haut : case « Exclure les prix suspects » + compteur « n lignes suspectes écartées/incluses » dans la barre de statut
-
-### Étape B — Synthèse enrichie (volumes, marge, filtres)
-- [x] B1 `queries.get_sales_rotation(d_deb, d_fin)` : quantité nette vendue (`VC`, `TYPE_VALIDATION NOT IN (0,9)`, `QUANTITE - QTE_RETOUR`), vente moyenne/jour et jours de ventes sur la fenêtre `[max(d_deb, MIN(DATE_VENTE)), d_fin]`
-- [x] B2 `get_global_comparison` & `get_global_view` : ajout `LABO`, `FAMILLE`, `STOCK_MIN`, `VENTE_QTE`, `VENTE_JOUR`, `COUVERTURE_J` (= stock / vente jour), `MARGE_MEILLEUR_PCT` et `MARGE_DERNIER_PCT` (= (PPA dernier achat − prix) / PPA)
-- [x] B3 `ui/tab_global.py` : 2ᵉ rangée de filtres — labo, famille, stock (tous / > 0 / rupture), « acheté ≥ N fois », « vendu sur la période » ; nouvelles colonnes (`Labo`, `Vente pér.`, `Couv. (j)`, `Marge meill.`, `Marge dern.`) dans `GlobalTableModel` avec tri
-- [x] B4 `export_excel.export_global_excel` : nouvelles colonnes intégrées
-
-### Étape C — Onglet « Alertes prix »
-- [x] C1 `queries.get_price_hausses(d_deb, d_fin, include_cf, seuil_hausse, exclude_suspects)` & `get_suspects(...)` : par (produit, fournisseur) dernier prix vs achat précédent du même fournisseur (`ROW_NUMBER()` self-join compatible SQL 2014/level 100) → `HAUSSE_PCT` ; types d'alerte `HAUSSE` et `SUSPECT`
-- [x] C2 `ui/tab_alerts.py` : `QTableView` + modèle virtuel `AlertsTableModel`, filtre par type, réglage du seuil (mémorisé), double-clic → ouvre la fiche produit
-- [x] C3 `export_excel.export_alerts_excel`
-
-### Étape D — Fiche produit : simulateur de quantité + évolution des prix
-- [x] D1 `analytics/simulator.py` : `simulate_quantity()` — pour une quantité reçue souhaitée N et l'historique réel d'un produit, retourne par fournisseur le meilleur palier atteignable (Qté, UG, date), le prix unitaire estimé, le coût total, l'écart vs le meilleur, et le statut « palier non atteint » (avec le plus petit palier observé)
-- [x] D2 `tab_product.py` : zone basse en `QTabWidget` — « Historique des achats » · « Évolution des prix » · « Simulateur quantité » (spin quantité + tableau résultat + mention non contractuelle + ajout à la liste d'achat)
-- [x] D3 `ui/widgets/price_chart.py` : graphique `matplotlib` (une courbe par fournisseur, marqueurs rouges `x` pour les prix suspects, thème sombre), rendu paresseux (`showEvent`) à partir de l'historique déjà chargé
-
-### Étape E — Score fournisseur + onglet « Vue Fournisseurs »
-- [x] E1 `analytics/scoring.py` + `METHODE_SCORE_FOURNISSEUR.md` : composantes normalisées 0–100 (prix, péremption, bonus UG, régularité, stabilité CV) avec poids paramétrables et renormalisation automatique si une donnée manque (aucune utilisation des réclamations ni manquants)
-- [x] E2 `queries.get_supplier_product_stats` & `get_supplier_activity` : stats multi-fournisseurs, % moins cher, écart moyen pondéré, montant payé, % UG, péremption moyenne pondérée, CV et mois actifs
-- [x] E3 `ui/tab_suppliers.py` : tableau + score + décomposition au survol, double-clic → Synthèse filtrée sur ce fournisseur
-- [x] E4 Colonne « Score » ajoutée dans le comparatif de la fiche produit (`tab_product.py`)
-- [x] E5 `ui/settings_dialog.py` : poids du score (somme 100 %), seuils des composantes, seuil hausse (%) et couverture cible (j)
-- [x] E6 `export_excel.export_suppliers_excel`
-
-### Étape F — Onglet « Liste d'achat » (bon de commande)
-- [x] F1 `analytics/order_calc.py` : `suggest_order_quantity()` + `estimate_line_price()` (repose sur `simulator.py` pour la quantité retenue)
-- [x] F2 `ui/tab_order.py` : lignes interactives (Fournisseur réel en combo, Qté en spinbox, recalcul instantané PU/Total/Économie), récapitulatif par fournisseur, persistance JSON automatique dans `AppData/BestPrice/order_list.json`
-- [x] F3 Ajouts à la liste : depuis la Synthèse (sélection ou « + Surcoûts filtrés ») et depuis la fiche produit (fournisseur choisi dans le simulateur)
-- [x] F4 `export_excel.export_order_list` : feuille « Récapitulatif » + une feuille par fournisseur (bon de commande)
-
-### Étape G — Préférences, raccourcis, déploiement
-- [x] G1 Mémorisation via `settings.py` : période, option CF, exclusion des suspects, filtres des onglets, largeurs/ordre des colonnes (`saveState`), géométrie de la fenêtre et des splitters, seuils
-- [x] G2 Raccourcis : `F5` actualiser · `Ctrl+F` rechercher · `Ctrl+E` exporter · `Ctrl+1…5` onglets · `Ctrl+L` ajouter à la liste d'achat
-- [x] G3 `main.py --selftest` : charge les vraies données, vérifie chaque onglet puis quitte avec le code 0/1
-- [x] G4 `best_price.spec` (mode dossier `dist/BestPrice/BestPrice.exe`) + build `pyinstaller` + lancement de `BestPrice.exe --selftest`
-
-### Étape H — Vérification finale & Révision
-- [x] H1 Exécuter toutes les vérifications V1..V9 (`tests/verify_phase2.py` + `BestPrice.exe --selftest`)
-- [x] H2 Non-régression vérifiée (`09978` → `353.75 DA` ; `EA2355` → `60.2245 DA` ; double-clic Onglet 2 → Onglet 1 ; colonnes redimensionnables)
-- [x] H3 Mettre à jour la section `## Révision`
+### Étape 7 — Tests unitaires, vérification SQL/UI unifiée & recompilation `.exe`
+- [x] 7.1 Créer `tests/test_unit_pure.py` : tests unitaires purs et déterministes (zéro mock BDD) sur tous les formateurs numériques/paliers et sur `analytics/` (`simulator.py`, `scoring.py`, `order_calc.py`).
+- [x] 7.2 Unifier `tests/verify_ab.py` et `tests/verify_phase2.py` en un seul script complet `tests/verify_all.py` (et supprimer les deux anciens scripts redondants) contrôlant : tests purs + calculs SQL réels sur `XPERTPHARM5_7091_BOURENANE_RE` + `NATURE_ECART` + non-débordement par défaut (< 1600 px) + séparation des 2 vues d'alertes + badge `Liste d'Achat (N)` + 5 exports `.xlsx` + `main.py --selftest`.
+- [x] 7.3 Recompiler `dist/BestPrice/BestPrice.exe` (`python -m PyInstaller best_price.spec --noconfirm`), vérifier `BestPrice.exe --selftest` (`EXIT CODE: 0`) et rédiger la section `## Révision Phase 3` dans `todo.md`.
 
 ---
 
-## Révision Phase 2
+## Révision Phase 3
 
-### Constats techniques corrigés lors de l'implémentation
-- **SQL Server `compatibility_level = 100`** : `PERCENTILE_CONT` et `LAG` étant rejetés en niveau de compatibilité 100 sur la base cible, la médiane est calculée via `ROW_NUMBER()` et la comparaison à l'achat précédent via auto-jointure sur `ROW_NUMBER()` (`RN_D = 1 / 2`).
-- **Session SQL en français (`DATEFORMAT = dmy`)** : les paramètres date transmis via `pyodbc` sous forme d'objets `datetime` natifs restent exacts (la vérification de référence SQL en ligne de commande a été alignée en format ISO `yyyymmdd`).
-- **Retours comptoir `RC` vs `QTE_RETOUR`** : vérifié sur 12 mois (`QTE_RETOUR` sur `VC` = `1 208`, quantités sur `RC` = `1 388`), confirmant que les retours sont déjà reflétés dans `VTE_VENTE_DETAIL.QTE_RETOUR` (pas de double déduction).
-- **Performance SQL & Graphique** : matérialisation de la CTE des achats dans `#AchatsDoc` en un seul lot SQL (`execute_prepared`), et remplacement de `tight_layout()` par `subplots_adjust()` dans `PriceChartWidget` (rendu passant de `0.5045 s` à `0.016–0.044 s`).
-- **Chemin `bdd2.txt` en mode exécutable** : `paths.find_bdd2()` remonte jusqu'à 3 niveaux parents depuis `app_dir()` afin de fonctionner à la fois en déploiement autonome (`bdd2.txt` à côté de `BestPrice.exe`) et depuis `dist/BestPrice/`.
-- **Désignation complète (`dbo.GET_DESIGNATION_PRODUIT`)** : ajout de `LEFT JOIN BSE_PRODUIT_FORMES frm ON frm.CODE = p.CODE_FORME` et utilisation de `dbo.GET_DESIGNATION_PRODUIT(p.DESIGNATION, p.DOSAGE, p.UNITE, p.CONDIT, frm.DESIGNATION)` dans `get_global_comparison`, `get_product_info`, `get_suspects` et `get_price_hausses` (`queries.py`).
-- **Correction démarrage AppData & largeur minimale fenêtre** :
-  - `settings.py` & `ui/main_window.py` : persistance de `period_date_debut` / `period_date_fin` et bascule automatique sur `12 derniers mois` si `period_months=-1` sans dates valides (`> 2000`) dans `settings.ini` (corrige la plage `01/01/2000 → 01/01/2000` qui renvoyait 0 produit) ; lecture des `QDateEdit` déplacée hors du thread worker.
-  - `ui/main_window.py`, `ui/theme.py`, `ui/tab_product.py`, `ui/tab_global.py`, `ui/tab_alerts.py`, `ui/tab_suppliers.py`, `ui/tab_order.py` : barre d'outils sur 2 lignes, `QSizePolicy.Ignored` sur les labels/KPI longs et combobox labo/famille bornées — `MainWindow.minimumSizeHint()` ramené de `2100×477` (`1648×550` mini) à `1303×563` (tient sous un écran `1600 px` sans avertissement `setGeometry`).
+### Résumé des modifications apportées
+1. **Formatage numérique français, vocabulaire officine & seuils centralisés** :
+   - `settings.py` & `ui/settings_dialog.py` : regroupement de tous les seuils visuels et métier (`surcout_min_pct = 1,0 %`, `surcout_fort_pct = 5,0 %`, `couverture_alerte_j = 15 j`, `peremption_alerte_mois = 6 mois`, `cv_stable_pct = 5,0 %`, `cv_variable_pct = 12,0 %`).
+   - `ui/db_config_dialog.py` : séparation de `DbConfigDialog` hors de `ui/theme.py`.
+   - `ui/theme.py` & `analytics/order_calc.py` : virgule décimale française, suppression de `" DA"` dans les cellules (`(DA)` dans les en-têtes uniquement), `fmt_price` (2 décimales pour les prix unitaires), `fmt_amount` (0 décimale dès `1 000 DA` ou centimes nuls, montant exact en info-bulle), paliers en notation commerciale **`Payées + Gratuites UG`** (`10 + 2 UG`), qualificatif lisible **`Stable` / `Variable` / `Instable`** au lieu de `Stab. CV %`, et terme unique **`Marge / PPA (%)`**.
+2. **Factorisation technique (`workers/` & `ui/widgets/`)** :
+   - `workers/query_worker.py` : ajout de `WorkerRunner` supprimant le code dupliqué `_retired_workers` dans `main_window.py`, `tab_product.py` et `tab_order.py`.
+   - `ui/widgets/table_helpers.py` : création de `ColumnSpec`, `SpecTableModel` (modèle virtuel déclaratif homogénéisant les grilles en `QTableView`) et `ColumnChooser` (bouton interactif `Colonnes (visibles/total)` persisté dans `settings.ini`).
+   - `ui/widgets/simulator_panel.py` : extraction du simulateur de quantité hors de `tab_product.py`.
+3. **Découpage SQL & qualification réelle de la `Nature écart`** :
+   - Découpage de `database/queries.py` en 4 sous-modules (`database/core.py`, `database/global_queries.py`, `database/product_queries.py`, `database/alert_supplier_queries.py`) avec façade compatible `database/queries.py`.
+   - `classify_nature_ecart` (`database/global_queries.py`) distingue sur données SQL réelles **`Surcoût direct`**, **`Effet palier UG`**, **`Hausse PPA`** et **`Aligné / N°1`**.
+4. **Refonte ergonomique des 5 onglets & exports Excel** :
+   - `ui/main_window.py` & `main.py` : ouverture directe sur **`1. Synthèse Globale`**, badge dynamique **`5. Liste d'Achat (N)`**, et remplacement de tous les accès privés inter-onglets par une API publique.
+   - Largeurs visibles par défaut sans scroll horizontal sur écran `1600 px` : `Synthèse Globale = 1 233 px` (11/19 colonnes), `Fiche Produit = 1 014 px / 1 021 px`, `Vue Fournisseurs = 1 091 px` (11/15 colonnes).
+   - `ui/tab_alerts.py` & `export_excel.py` : séparation en **2 vues et 2 feuilles Excel dédiées** (`Hausses fournisseurs` et `Anomalies / Prix suspects`).
+   - `ui/tab_suppliers.py` & `ui/tab_product.py` : bandeau permanent affichant en clair la décomposition des 5 sous-scores du fournisseur sélectionné.
+   - `ui/widgets/price_chart.py` : ajout de la ligne horizontale pointillée du **dernier PPA** et d'un marqueur losange sur les **achats avec UG**.
+   - Filtre `Famille` (`ui/tab_global.py`) affichant le nombre exact de produits renseignés et masqué automatiquement s'il est vide.
+5. **Documentation & Tests** :
+   - Création de `README.md` et `REGLES_METIER.md`.
+   - Création de `tests/test_unit_pure.py` et fusion des vérifications dans `tests/verify_all.py` (suppression de `verify_ab.py` et `verify_phase2.py`).
 
-### Résultats des vérifications mesurées (`verify_phase2.py` + `BestPrice.exe --selftest`)
-- **V1 & Non-régression** : `EA2699` sur `2021LFBR/3416/21` = `190.3167 DA` (marquée suspecte pour remise ligne ≥ 50 %), `09978` = `353.75 DA`, `EA2355` = `60.2245 DA`.
-- **Désignations complètes** : `07067` → `'MYCINAD 500MG  COMP.PELLI.SEC BTE/03'`, `07068` → `'CO-TENSOPREL 50 MG/25 MG  COMP. BTE/30'`, `07127` → `'EVOFENID 100 MG  COMP.PELLI BTE/30'` ; `get_global_comparison` (`2 891` lignes) en `1.22 s`.
-- **V2 (Rotation 12 mois `2025-12-09 → 2026-12-09`)** : `3 260` produits vendus, `99 822` unités nettes (conforme au SQL indépendant à dates ISO).
-- **V3 (Suspects)** : `82` lignes `< 1 DA` sur tout l'historique (conforme au SQL indépendant).
-- **V4 (Hausses ≥ 5 %)** : `296` hausses détectées en `0.92 s` ; contrôle manuel exact sur 3 produits réels (`MM200924094738` = `+300.00%`, `EA1889` = `+256.06%`, `09851` = `+235.71%`).
-- **V5 (Simulateur)** : palier `< min` → aucun atteint ; palier observé (`09514`, `q=56`) → `PU = 2396.43 DA`.
-- **V6 (Score)** : `18` fournisseurs scorés dans `[0, 100]` ; somme des poids = `100 %` ; contrôle péremption `oasis` = `21.78 mois` (recalcul SQL = `21.78 mois`).
-- **V7 (Liste d'achat & 5 Exports Excel)** : `suggest_order_quantity` vérifiée ; `Total Excel commande = 52104.38 DA` identique à la somme des lignes ; les 5 classeurs `.xlsx` ré-ouverts avec `openpyxl`.
-- **V8 (Performances UI)** : remplissage des 4 modèles UI en `0.0288 s` (`< 0.15 s`), rendu graphique en `0.0443 s` (`< 0.5 s`).
-- **Démarrage avec `%APPDATA%\BestPrice\settings.ini` réel** : récupération automatique sur `12 derniers mois` (`2025-12-09 → 2026-12-09`), `1 367` produits multi-fournisseurs, `BIORAPID 100 UI/ML   B05 STYL PREREMP 3ML` (`5` fournisseurs), `minSizeHint = 1303×563`.
-- **V9 (Exécutable PyInstaller)** : `dist\BestPrice\BestPrice.exe --selftest` terminé avec **`EXE EXIT CODE: 0`** (`global=1367, alerts=320, suppliers=18`, `BIORAPID 100 UI/ML   B05 STYL PREREMP 3ML | chart=0.033s | sim=5`, Excel `2 feuilles`).
-
-## Vérifications prévues (chiffres réels recalculés en SQL)
-
-| # | Contrôle | Valeur attendue |
-|---|---|---|
-| V1 | Remise ligne : `EA2699` sur `2021LFBR/3416/21` (3 × 1 141,67, remise 83,33 %) | prix effectif **190,3167 DA** et ligne marquée suspecte (taux ≥ 50 %) |
-| V2 | Rotation 12 mois (2025-04-01 → 2026-04-01) | **3 387 produits**, **117 488 unités nettes** |
-| V3 | Suspects | nombre de lignes < 1 DA identique à la requête SQL de contrôle (67 sur tout l'historique) ; aucun prix < 1 DA dans les « meilleurs prix » quand la case est cochée |
-| V4 | Hausse de prix | recalcul manuel `dernier / précédent − 1` pour 3 produits réels pris au hasard = valeur affichée |
-| V5 | Simulateur | N inférieur au plus petit palier → « non atteint » ; N égal à un palier observé → prix identique à la ligne d'historique correspondante |
-| V6 | Score | recalcul SQL indépendant d'une composante (péremption moyenne) pour un fournisseur = valeur utilisée ; somme des poids = 100 % |
-| V7 | Liste d'achat | quantité recalculée à la main pour 2 produits réels ; total Excel = somme des lignes ; classeur ré-ouvert avec `openpyxl` |
-| V8 | Performance | chaque requête sur 12 mois ≤ 5 s ; remplissage des modèles UI < 0,15 s ; graphique < 0,5 s ; aucune requête SQL sur le thread UI |
-| V9 | Exécutable | `best_price.exe --selftest` retourne 0 ; fonctionne sans Python installé |
-
-## Risques / points d'attention
-- La requête de rotation agrège ~220 000 ventes : mesurer son temps et, si besoin, la restreindre aux produits du périmètre d'achat.
-- Les composantes du score reposent sur des seuils métier (décision 3) : ils sont paramétrables et documentés dans `METHODE_SCORE_FOURNISSEUR.md`.
-- Le simulateur est une **estimation fondée sur l'historique**, jamais une promesse du fournisseur (mention affichée).
-
-### Re-plan si
-- la rotation des ventes est trop lente pour un chargement interactif ;
-- `PERCENTILE_CONT` ou `LAG` se comporte différemment sur la base cible (2019) ;
-- le build `pyinstaller` échoue à embarquer `matplotlib`/`pyodbc`.
+### Résultats mesurés sur la base réelle (`XPERTPHARM5_7091_BOURENANE_RE`)
+- **Tests unitaires purs** (`tests/test_unit_pure.py`) : `100 % OK`.
+- **Non-régression SQL** : `09978` = `353,75 DA`, `EA2355` = `60,2245 DA`, `EA2699` = `190,3167 DA` (suspect), `07067` = `MYCINAD 500MG  COMP.PELLI.SEC BTE/03`.
+- **Distribution réelle de `Nature écart`** sur les `1 437` produits multi-fournisseurs (12 mois) : `1 020 Aligné / N°1`, **`145 Surcoûts directs`**, `146 Hausse PPA`, `126 Effet palier UG` (évite 272 faux positifs lors du filtrage des vrais surcoûts actionnables).
+- **Performances UI** : remplissage des 4 modèles en `0,071 s` (`< 0,15 s`), rendu graphique enrichi PPA/UG en `0,059–0,164 s` (`< 0,5 s`).
+- **Exécutable autonome** : `dist\BestPrice\BestPrice.exe --selftest` validé avec **`EXE EXIT CODE: 0`** (`global=1437, alerts=283, suppliers=19`, badge `5. Liste d'Achat (1)`, exports `.xlsx` conformes).

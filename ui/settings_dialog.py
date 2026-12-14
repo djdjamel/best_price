@@ -2,6 +2,7 @@
 Dialogue de configuration des paramètres métier :
 - Poids du score fournisseur (total 100 %)
 - Seuils des composantes du score
+- Seuils visuels & d'interprétation (surcoût, couverture, péremption, régularité prix)
 - Seuil d'alerte hausse de prix (%) et couverture cible (jours)
 """
 from __future__ import annotations
@@ -27,8 +28,8 @@ from ui.theme import DANGER, SUCCESS
 class SettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Paramètres Score & Décision — BestPrice")
-        self.setMinimumWidth(460)
+        self.setWindowTitle("Paramètres Score, Seuils & Décision — BestPrice")
+        self.setMinimumWidth(520)
         self._build_ui()
         self._load_values()
 
@@ -36,7 +37,11 @@ class SettingsDialog(QDialog):
         root = QVBoxLayout(self)
         root.setSpacing(10)
 
-        # Groupe 1 : Poids du score fournisseur
+        cols = QHBoxLayout()
+        cols.setSpacing(10)
+
+        # Colonne gauche : Score fournisseur (poids + normalisation)
+        left_col = QVBoxLayout()
         grp_w = QGroupBox("Pondération du score fournisseur (somme = 100 %)")
         fw = QFormLayout(grp_w)
         self.spn_w_prix = self._mk_int_spin(0, 100, " %")
@@ -47,38 +52,59 @@ class SettingsDialog(QDialog):
         for s in (self.spn_w_prix, self.spn_w_per, self.spn_w_ug, self.spn_w_reg, self.spn_w_stab):
             s.valueChanged.connect(self._update_sum_label)
 
-        fw.addRow("Prix (écart au meilleur PMP) :", self.spn_w_prix)
+        fw.addRow("Prix (écart au meilleur prix moy.) :", self.spn_w_prix)
         fw.addRow("Péremption moyenne :", self.spn_w_per)
         fw.addRow("Bonus UG moyen :", self.spn_w_ug)
         fw.addRow("Régularité (mois actifs / récence) :", self.spn_w_reg)
-        fw.addRow("Stabilité des prix (CV) :", self.spn_w_stab)
+        fw.addRow("Régularité des prix (CV) :", self.spn_w_stab)
         self.lbl_sum = QLabel("Total : 100 %")
         fw.addRow("", self.lbl_sum)
-        root.addWidget(grp_w)
+        left_col.addWidget(grp_w)
 
-        # Groupe 2 : Seuils de normalisation du score
-        grp_s = QGroupBox("Seuils des composantes du score")
+        grp_s = QGroupBox("Seuils de calcul du score (0 – 100)")
         fs = QFormLayout(grp_s)
         self.spn_prix_max = self._mk_dbl_spin(1.0, 200.0, 1, " %")
         self.spn_per_min = self._mk_dbl_spin(0.0, 36.0, 1, " mois")
         self.spn_per_max = self._mk_dbl_spin(1.0, 60.0, 1, " mois")
         self.spn_ug_full = self._mk_dbl_spin(1.0, 100.0, 1, " %")
         self.spn_cv_max = self._mk_dbl_spin(1.0, 100.0, 1, " %")
-        fs.addRow("Écart de prix donnant score 0 :", self.spn_prix_max)
-        fs.addRow("Péremption donnant score 0 :", self.spn_per_min)
-        fs.addRow("Péremption donnant score 100 :", self.spn_per_max)
-        fs.addRow("Taux UG donnant score 100 :", self.spn_ug_full)
-        fs.addRow("Instabilité CV donnant score 0 :", self.spn_cv_max)
-        root.addWidget(grp_s)
+        fs.addRow("Écart de prix donnant 0 :", self.spn_prix_max)
+        fs.addRow("Péremption donnant 0 :", self.spn_per_min)
+        fs.addRow("Péremption donnant 100 :", self.spn_per_max)
+        fs.addRow("Taux UG donnant 100 :", self.spn_ug_full)
+        fs.addRow("Variation CV donnant 0 :", self.spn_cv_max)
+        left_col.addWidget(grp_s)
+        cols.addLayout(left_col, 1)
 
-        # Groupe 3 : Alertes & Liste d'achat
-        grp_m = QGroupBox("Alertes & Liste d'achat")
+        # Colonne droite : Alertes, Seuils visuels & Liste d'achat
+        right_col = QVBoxLayout()
+        grp_t = QGroupBox("Seuils d'affichage & d'interprétation")
+        ft = QFormLayout(grp_t)
+        self.spn_surcout_min = self._mk_dbl_spin(0.1, 50.0, 1, " %")
+        self.spn_surcout_fort = self._mk_dbl_spin(0.5, 100.0, 1, " %")
+        self.spn_couv_alerte = self._mk_dbl_spin(1.0, 120.0, 0, " j")
+        self.spn_per_alerte = self._mk_dbl_spin(1.0, 36.0, 1, " mois")
+        self.spn_cv_stable = self._mk_dbl_spin(0.5, 50.0, 1, " %")
+        self.spn_cv_variable = self._mk_dbl_spin(1.0, 100.0, 1, " %")
+        ft.addRow("Seuil de surcoût (orange) :", self.spn_surcout_min)
+        ft.addRow("Seuil de surcoût fort (rouge) :", self.spn_surcout_fort)
+        ft.addRow("Alerte couverture stock < :", self.spn_couv_alerte)
+        ft.addRow("Alerte péremption courte < :", self.spn_per_alerte)
+        ft.addRow("Prix « Stable » si CV ≤ :", self.spn_cv_stable)
+        ft.addRow("Prix « Variable » si CV ≤ :", self.spn_cv_variable)
+        right_col.addWidget(grp_t)
+
+        grp_m = QGroupBox("Alertes hausses & Liste d'achat")
         fm = QFormLayout(grp_m)
         self.spn_hausse = self._mk_dbl_spin(0.5, 100.0, 1, " %")
         self.spn_couv = self._mk_int_spin(1, 180, " jours")
         fm.addRow("Seuil alerte hausse de prix :", self.spn_hausse)
         fm.addRow("Couverture cible par défaut :", self.spn_couv)
-        root.addWidget(grp_m)
+        right_col.addWidget(grp_m)
+        right_col.addStretch()
+        cols.addLayout(right_col, 1)
+
+        root.addLayout(cols)
 
         btn_row = QHBoxLayout()
         btn_reset = QPushButton("Réinitialiser par défaut")
@@ -120,6 +146,12 @@ class SettingsDialog(QDialog):
         self.spn_per_max.setValue(float(g("score/per_max")))
         self.spn_ug_full.setValue(float(g("score/ug_full")))
         self.spn_cv_max.setValue(float(g("score/cv_max")))
+        self.spn_surcout_min.setValue(float(g("thresholds/surcout_min_pct")))
+        self.spn_surcout_fort.setValue(float(g("thresholds/surcout_fort_pct")))
+        self.spn_couv_alerte.setValue(float(g("thresholds/couverture_alerte_j")))
+        self.spn_per_alerte.setValue(float(g("thresholds/peremption_alerte_mois")))
+        self.spn_cv_stable.setValue(float(g("thresholds/cv_stable_pct")))
+        self.spn_cv_variable.setValue(float(g("thresholds/cv_variable_pct")))
         self.spn_hausse.setValue(float(g("alerts/seuil_hausse")))
         self.spn_couv.setValue(int(g("order/couverture_cible")))
         self._update_sum_label()
@@ -149,6 +181,12 @@ class SettingsDialog(QDialog):
         if self.spn_per_max.value() <= self.spn_per_min.value():
             QMessageBox.warning(self, "Seuils péremption invalides", "La péremption max doit être supérieure à la péremption min.")
             return
+        if self.spn_surcout_fort.value() <= self.spn_surcout_min.value():
+            QMessageBox.warning(self, "Seuils surcoût invalides", "Le seuil de surcoût fort doit être supérieur au seuil de surcoût.")
+            return
+        if self.spn_cv_variable.value() <= self.spn_cv_stable.value():
+            QMessageBox.warning(self, "Seuils CV invalides", "Le seuil CV « Variable » doit être supérieur au seuil « Stable ».")
+            return
 
         settings.set("score/w_prix", self.spn_w_prix.value())
         settings.set("score/w_per", self.spn_w_per.value())
@@ -160,6 +198,12 @@ class SettingsDialog(QDialog):
         settings.set("score/per_max", self.spn_per_max.value())
         settings.set("score/ug_full", self.spn_ug_full.value())
         settings.set("score/cv_max", self.spn_cv_max.value())
+        settings.set("thresholds/surcout_min_pct", self.spn_surcout_min.value())
+        settings.set("thresholds/surcout_fort_pct", self.spn_surcout_fort.value())
+        settings.set("thresholds/couverture_alerte_j", self.spn_couv_alerte.value())
+        settings.set("thresholds/peremption_alerte_mois", self.spn_per_alerte.value())
+        settings.set("thresholds/cv_stable_pct", self.spn_cv_stable.value())
+        settings.set("thresholds/cv_variable_pct", self.spn_cv_variable.value())
         settings.set("alerts/seuil_hausse", self.spn_hausse.value())
         settings.set("order/couverture_cible", self.spn_couv.value())
         self.accept()

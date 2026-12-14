@@ -1,146 +1,204 @@
 """
-Onglet 3 — Alertes de prix (hausses vs achat précédent chez le même fournisseur + prix suspects).
+Onglet 3 — Alertes Prix séparé en deux vues métier dédiées (sans colonnes à double sens) :
+1. Hausses fournisseurs (dernier achat vs achat précédent chez le même fournisseur)
+2. Anomalies / Prix suspects (< 1 DA, remise ligne >= 50 %, ou écart x5 vs médiane du produit)
 """
 from __future__ import annotations
 
 from datetime import date
 from typing import Any
 
-from PyQt6.QtCore import QAbstractTableModel, QModelIndex, QTimer, Qt, pyqtSignal
-from PyQt6.QtGui import QColor
+from PyQt6.QtCore import QModelIndex, QTimer, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
-    QAbstractItemView,
-    QComboBox,
     QDoubleSpinBox,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
+    QPushButton,
+    QTabWidget,
     QTableView,
     QVBoxLayout,
     QWidget,
 )
 
 import settings
-from ui.theme import ACCENT, DANGER, KpiCard, TEXT_DIM, WARNING, fmt_date, fmt_money
+from ui.theme import (
+    ACCENT,
+    DANGER,
+    KpiCard,
+    TEXT_DIM,
+    WARNING,
+    fmt_date,
+    fmt_palier,
+    fmt_palier_tooltip,
+    fmt_pct,
+    fmt_price,
+    fmt_qty,
+)
+from ui.widgets.table_helpers import (
+    ALIGN_CENTER,
+    ALIGN_LEFT,
+    ALIGN_RIGHT,
+    ColumnChooser,
+    ColumnSpec,
+    SpecTableModel,
+    setup_spec_table,
+)
 
-_COLUMNS = [
-    ("Type", 82),
-    ("Date", 88),
-    ("Code", 82),
-    ("Désignation", 255),
-    ("Fournisseur", 170),
-    ("N° Doc", 120),
-    ("Prix Actuel", 96),
-    ("Réf. Préc./Méd.", 105),
-    ("Variation / Taux", 105),
-    ("Détail / Motif", 230),
+_HAUSSES_COLUMNS: list[ColumnSpec] = [
+    ColumnSpec(
+        "Date", 88,
+        display=lambda r: fmt_date(r["DATE_DOC"]),
+        sort_key=lambda r: r["DATE_DOC"] or date.min,
+        align=ALIGN_CENTER,
+    ),
+    ColumnSpec(
+        "Désignation", 265,
+        display=lambda r: r["DESIGNATION"],
+        sort_key=lambda r: r["DESIGNATION"].lower(),
+        tooltip=lambda r: f"{r['DESIGNATION']}\nCode : {r['CODE_PRODUIT']}",
+        locked=True,
+    ),
+    ColumnSpec(
+        "Fournisseur", 175,
+        display=lambda r: r["NOM_TIERS"],
+        sort_key=lambda r: r["NOM_TIERS"].lower(),
+    ),
+    ColumnSpec(
+        "N° Doc", 118,
+        display=lambda r: r["NUM_DOC"],
+        sort_key=lambda r: r["NUM_DOC"],
+    ),
+    ColumnSpec(
+        "Ancien prix net (DA)", 118,
+        display=lambda r: fmt_price(r["PRIX_PREC"]),
+        sort_key=lambda r: r["PRIX_PREC"],
+        align=ALIGN_RIGHT,
+    ),
+    ColumnSpec(
+        "Date ancien", 90,
+        display=lambda r: fmt_date(r["DATE_PREC"]),
+        sort_key=lambda r: r["DATE_PREC"] or date.min,
+        align=ALIGN_CENTER,
+    ),
+    ColumnSpec(
+        "Nouveau prix net (DA)", 124,
+        display=lambda r: fmt_price(r["PRIX_EFFECTIF"]),
+        sort_key=lambda r: r["PRIX_EFFECTIF"],
+        align=ALIGN_RIGHT,
+    ),
+    ColumnSpec(
+        "Hausse (%)", 88,
+        display=lambda r: fmt_pct(r["HAUSSE_PCT"], 1, signed=True),
+        sort_key=lambda r: r["HAUSSE_PCT"],
+        align=ALIGN_RIGHT,
+        fg=lambda r: DANGER if r["HAUSSE_PCT"] >= 15.0 else WARNING,
+    ),
+    ColumnSpec(
+        "Écart unit. (DA)", 102,
+        display=lambda r: fmt_price(r.get("ECART_DA", r["PRIX_EFFECTIF"] - r["PRIX_PREC"]), signed=True),
+        sort_key=lambda r: r.get("ECART_DA", r["PRIX_EFFECTIF"] - r["PRIX_PREC"]),
+        align=ALIGN_RIGHT,
+        fg=lambda r: DANGER if r["HAUSSE_PCT"] >= 15.0 else WARNING,
+    ),
+    ColumnSpec(
+        "Qté achetée", 100,
+        display=lambda r: fmt_palier(r["QTE_TOTALE"], r["QTE_UG"]),
+        sort_key=lambda r: r["QTE_TOTALE"],
+        align=ALIGN_CENTER,
+        tooltip=lambda r: fmt_palier_tooltip(r["QTE_TOTALE"], r["QTE_UG"]),
+        default_visible=False,
+    ),
+    ColumnSpec(
+        "Code", 80,
+        display=lambda r: r["CODE_PRODUIT"],
+        sort_key=lambda r: r["CODE_PRODUIT"],
+        default_visible=False,
+    ),
 ]
 
-_ALIGN_RIGHT = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-_ALIGN_CENTER = Qt.AlignmentFlag.AlignCenter
-_ALIGN_LEFT = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-
-
-class AlertsTableModel(QAbstractTableModel):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._rows: list[dict[str, Any]] = []
-        self._fg_bad = QColor(DANGER)
-        self._fg_warn = QColor(WARNING)
-
-    def set_rows(self, rows: list[dict[str, Any]]) -> None:
-        self.beginResetModel()
-        self._rows = list(rows)
-        self.endResetModel()
-
-    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
-        return 0 if parent.isValid() else len(self._rows)
-
-    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
-        return 0 if parent.isValid() else len(_COLUMNS)
-
-    def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
-        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
-            return _COLUMNS[section][0]
-        return None
-
-    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
-        if not index.isValid():
-            return None
-        r = self._rows[index.row()]
-        col = index.column()
-
-        if role == Qt.ItemDataRole.UserRole:
-            return r["CODE_PRODUIT"]
-        if role == Qt.ItemDataRole.TextAlignmentRole:
-            if col in (6, 7, 8):
-                return int(_ALIGN_RIGHT)
-            if col in (0, 1):
-                return int(_ALIGN_CENTER)
-            return int(_ALIGN_LEFT)
-        if role == Qt.ItemDataRole.ForegroundRole:
-            if col in (0, 8):
-                return self._fg_bad if r["TYPE_ALERTE"] == "SUSPECT" or (r["VARIATION_PCT"] or 0) >= 15 else self._fg_warn
-            return None
-        if role != Qt.ItemDataRole.DisplayRole:
-            return None
-
-        if col == 0:
-            return r["TYPE_ALERTE"]
-        if col == 1:
-            return fmt_date(r["DATE_DOC"])
-        if col == 2:
-            return r["CODE_PRODUIT"]
-        if col == 3:
-            return r["DESIGNATION"]
-        if col == 4:
-            return r["NOM_TIERS"]
-        if col == 5:
-            return r["NUM_DOC"]
-        if col == 6:
-            return fmt_money(r["PRIX_EFFECTIF"])
-        if col == 7:
-            return fmt_money(r["PRIX_REF"])
-        if col == 8:
-            vp = r["VARIATION_PCT"]
-            return f"{vp:+.1f}%" if vp is not None else "—"
-        if col == 9:
-            return r["MOTIF"]
-        return None
-
-    def sort(self, column: int, order: Qt.SortOrder = Qt.SortOrder.AscendingOrder) -> None:
-        if not self._rows:
-            return
-        reverse = order == Qt.SortOrder.DescendingOrder
-        key_funcs = {
-            0: lambda r: r["TYPE_ALERTE"],
-            1: lambda r: r["DATE_DOC"] or date.min,
-            2: lambda r: r["CODE_PRODUIT"],
-            3: lambda r: r["DESIGNATION"].lower(),
-            4: lambda r: r["NOM_TIERS"].lower(),
-            5: lambda r: r["NUM_DOC"],
-            6: lambda r: r["PRIX_EFFECTIF"],
-            7: lambda r: r["PRIX_REF"],
-            8: lambda r: r["VARIATION_PCT"] if r["VARIATION_PCT"] is not None else -9999.0,
-            9: lambda r: r["MOTIF"].lower(),
-        }
-        self.layoutAboutToBeChanged.emit()
-        self._rows.sort(key=key_funcs.get(column, key_funcs[1]), reverse=reverse)
-        self.layoutChanged.emit()
+_SUSPECTS_COLUMNS: list[ColumnSpec] = [
+    ColumnSpec(
+        "Date", 88,
+        display=lambda r: fmt_date(r["DATE_DOC"]),
+        sort_key=lambda r: r["DATE_DOC"] or date.min,
+        align=ALIGN_CENTER,
+    ),
+    ColumnSpec(
+        "Désignation", 260,
+        display=lambda r: r["DESIGNATION"],
+        sort_key=lambda r: r["DESIGNATION"].lower(),
+        tooltip=lambda r: f"{r['DESIGNATION']}\nCode : {r['CODE_PRODUIT']}",
+        locked=True,
+    ),
+    ColumnSpec(
+        "Fournisseur", 170,
+        display=lambda r: r["NOM_TIERS"],
+        sort_key=lambda r: r["NOM_TIERS"].lower(),
+    ),
+    ColumnSpec(
+        "N° Doc", 118,
+        display=lambda r: r["NUM_DOC"],
+        sort_key=lambda r: r["NUM_DOC"],
+    ),
+    ColumnSpec(
+        "Qté (Payée + UG)", 110,
+        display=lambda r: fmt_palier(r["QTE_TOTALE"], r["QTE_UG"]),
+        sort_key=lambda r: r["QTE_TOTALE"],
+        align=ALIGN_CENTER,
+        tooltip=lambda r: fmt_palier_tooltip(r["QTE_TOTALE"], r["QTE_UG"]),
+    ),
+    ColumnSpec(
+        "Prix facturé (DA)", 106,
+        display=lambda r: fmt_price(r["PU_BRUT"]),
+        sort_key=lambda r: r["PU_BRUT"],
+        align=ALIGN_RIGHT,
+    ),
+    ColumnSpec(
+        "Prix net réel (DA)", 108,
+        display=lambda r: fmt_price(r["PRIX_EFFECTIF"]),
+        sort_key=lambda r: r["PRIX_EFFECTIF"],
+        align=ALIGN_RIGHT,
+        fg=lambda _r: DANGER,
+    ),
+    ColumnSpec(
+        "Médiane produit (DA)", 118,
+        display=lambda r: fmt_price(r["PRIX_MEDIAN"]),
+        sort_key=lambda r: r["PRIX_MEDIAN"],
+        align=ALIGN_RIGHT,
+    ),
+    ColumnSpec(
+        "Motif de l'anomalie", 215,
+        display=lambda r: r["MOTIF_SUSPECT"],
+        sort_key=lambda r: r["MOTIF_SUSPECT"].lower(),
+        fg=lambda _r: DANGER,
+    ),
+    ColumnSpec(
+        "Code", 80,
+        display=lambda r: r["CODE_PRODUIT"],
+        sort_key=lambda r: r["CODE_PRODUIT"],
+        default_visible=False,
+    ),
+]
 
 
 class TabAlerts(QWidget):
-    """Onglet des alertes : hausses de prix par fournisseur et lignes suspectes."""
+    """Onglet des alertes avec deux vues dédiées : Hausses fournisseurs et Anomalies de saisie."""
 
     product_selected = pyqtSignal(str)
     threshold_changed = pyqtSignal(float)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._all_rows: list[dict[str, Any]] = []
-        self._filtered: list[dict[str, Any]] = []
-        self._model = AlertsTableModel(self)
+        self._hausses_all: list[dict[str, Any]] = []
+        self._suspects_all: list[dict[str, Any]] = []
+        self._hausses_filtered: list[dict[str, Any]] = []
+        self._suspects_filtered: list[dict[str, Any]] = []
+
+        self._hausses_model = SpecTableModel(_HAUSSES_COLUMNS, user_role_getter="CODE_PRODUIT", parent=self)
+        self._suspects_model = SpecTableModel(_SUSPECTS_COLUMNS, user_role_getter="CODE_PRODUIT", parent=self)
+        self._hausses_chooser: ColumnChooser | None = None
+        self._suspects_chooser: ColumnChooser | None = None
 
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
@@ -163,17 +221,10 @@ class TabAlerts(QWidget):
         bar.setSpacing(10)
 
         self.ed_search = QLineEdit()
-        self.ed_search.setPlaceholderText("Filtrer par produit, code, fournisseur ou motif...")
+        self.ed_search.setPlaceholderText("Filtrer par produit, code, fournisseur, N° document ou motif...")
         self.ed_search.setClearButtonEnabled(True)
         self.ed_search.textChanged.connect(lambda: self._search_timer.start())
         bar.addWidget(self.ed_search, 2)
-
-        self.cmb_type = QComboBox()
-        self.cmb_type.addItem("Toutes les alertes", "ALL")
-        self.cmb_type.addItem("Hausses de prix uniquement", "HAUSSE")
-        self.cmb_type.addItem("Prix suspects uniquement", "SUSPECT")
-        self.cmb_type.currentIndexChanged.connect(self._apply_filters)
-        bar.addWidget(self.cmb_type)
 
         bar.addWidget(QLabel("Seuil hausse :"))
         self.spn_seuil = QDoubleSpinBox()
@@ -184,86 +235,85 @@ class TabAlerts(QWidget):
         self.spn_seuil.valueChanged.connect(lambda: self._seuil_timer.start())
         bar.addWidget(self.spn_seuil)
 
-        hint = QLabel("Double-clic = fiche")
+        hint = QLabel("Double-clic = fiche produit")
         hint.setStyleSheet(f"color: {TEXT_DIM}; font-size: 8.5pt;")
         bar.addWidget(hint)
         layout.addLayout(bar)
 
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(8)
-        self.kpi_total = KpiCard("Total alertes affichées")
-        self.kpi_hausses = KpiCard("Hausses de prix détectées")
-        self.kpi_suspects = KpiCard("Lignes suspectes détectées")
-        kpi_row.addWidget(self.kpi_total)
+        self.kpi_hausses = KpiCard("Hausses fournisseurs détectées")
+        self.kpi_max_hausse = KpiCard("Plus forte hausse")
+        self.kpi_suspects = KpiCard("Anomalies / Prix suspects")
         kpi_row.addWidget(self.kpi_hausses)
+        kpi_row.addWidget(self.kpi_max_hausse)
         kpi_row.addWidget(self.kpi_suspects)
         layout.addLayout(kpi_row)
 
-        self.table = QTableView()
-        self.table.setModel(self._model)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setAlternatingRowColors(True)
-        self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(25)
-        self.table.setWordWrap(False)
-        self.table.setSortingEnabled(True)
+        self.sub_tabs = QTabWidget()
 
-        hdr = self.table.horizontalHeader()
-        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        hdr.setStretchLastSection(False)
-        for idx, (_, w) in enumerate(_COLUMNS):
-            self.table.setColumnWidth(idx, w)
+        # Sous-vue 1 : Hausses fournisseurs
+        h_page = QWidget()
+        hl = QVBoxLayout(h_page)
+        hl.setContentsMargins(6, 6, 6, 6)
+        hl.setSpacing(4)
+        h_top = QHBoxLayout()
+        h_lbl = QLabel("Comparaison du dernier achat d'un fournisseur à l'achat précédent chez ce même fournisseur")
+        h_lbl.setStyleSheet(f"color: {TEXT_DIM}; font-size: 8.5pt;")
+        h_top.addWidget(h_lbl, 1)
+        self.btn_h_cols = QPushButton("Colonnes")
+        h_top.addWidget(self.btn_h_cols)
+        hl.addLayout(h_top)
 
-        self.table.doubleClicked.connect(self._on_double_click)
-        layout.addWidget(self.table, 1)
+        self.tbl_hausses = QTableView()
+        setup_spec_table(self.tbl_hausses, self._hausses_model)
+        self._hausses_chooser = ColumnChooser(self.btn_h_cols, self.tbl_hausses, _HAUSSES_COLUMNS, "ui/tab_alerts_h_v2")
+        self.tbl_hausses.doubleClicked.connect(self._on_double_click)
+        hl.addWidget(self.tbl_hausses, 1)
+        self.sub_tabs.addTab(h_page, "Hausses fournisseurs (0)")
 
-    def _emit_seuil(self) -> None:
-        val = self.spn_seuil.value()
-        settings.set("alerts/seuil_hausse", val)
-        self.threshold_changed.emit(val)
+        # Sous-vue 2 : Anomalies / Prix suspects
+        s_page = QWidget()
+        sl = QVBoxLayout(s_page)
+        sl.setContentsMargins(6, 6, 6, 6)
+        sl.setSpacing(4)
+        s_top = QHBoxLayout()
+        s_lbl = QLabel("Lignes aberrantes (< 1 DA, remise ligne ≥ 50 % ou écart ×5 vs médiane) écartées des comparatifs si l'option du haut est cochée")
+        s_lbl.setStyleSheet(f"color: {TEXT_DIM}; font-size: 8.5pt;")
+        s_top.addWidget(s_lbl, 1)
+        self.btn_s_cols = QPushButton("Colonnes")
+        s_top.addWidget(self.btn_s_cols)
+        sl.addLayout(s_top)
+
+        self.tbl_suspects = QTableView()
+        setup_spec_table(self.tbl_suspects, self._suspects_model)
+        self._suspects_chooser = ColumnChooser(self.btn_s_cols, self.tbl_suspects, _SUSPECTS_COLUMNS, "ui/tab_alerts_s_v2")
+        self.tbl_suspects.doubleClicked.connect(self._on_double_click)
+        sl.addWidget(self.tbl_suspects, 1)
+        self.sub_tabs.addTab(s_page, "Anomalies / Prix suspects (0)")
+
+        layout.addWidget(self.sub_tabs, 1)
+
+    # ── API publique ──
+
+    def set_data(self, hausses: list[dict[str, Any]], suspects: list[dict[str, Any]]) -> None:
+        self._hausses_all = list(hausses)
+        self._suspects_all = list(suspects)
+        self._apply_filters()
 
     def sync_threshold_from_settings(self) -> None:
         self.spn_seuil.blockSignals(True)
         self.spn_seuil.setValue(float(settings.get("alerts/seuil_hausse", 5.0)))
         self.spn_seuil.blockSignals(False)
 
-    def set_data(self, hausses: list[dict[str, Any]], suspects: list[dict[str, Any]]) -> None:
-        unified: list[dict[str, Any]] = []
-        for h in hausses:
-            unified.append({
-                "TYPE_ALERTE": "HAUSSE",
-                "DATE_DOC": h["DATE_DOC"],
-                "CODE_PRODUIT": h["CODE_PRODUIT"],
-                "DESIGNATION": h["DESIGNATION"],
-                "NOM_TIERS": h["NOM_TIERS"],
-                "NUM_DOC": h["NUM_DOC"],
-                "PRIX_EFFECTIF": h["PRIX_EFFECTIF"],
-                "PRIX_REF": h["PRIX_PREC"],
-                "VARIATION_PCT": h["HAUSSE_PCT"],
-                "MOTIF": f"Hausse vs achat précédent du {fmt_date(h['DATE_PREC'])}",
-            })
-        for s in suspects:
-            med = s["PRIX_MEDIAN"]
-            var = ((s["PRIX_EFFECTIF"] - med) / med * 100.0) if med > 0 else None
-            unified.append({
-                "TYPE_ALERTE": "SUSPECT",
-                "DATE_DOC": s["DATE_DOC"],
-                "CODE_PRODUIT": s["CODE_PRODUIT"],
-                "DESIGNATION": s["DESIGNATION"],
-                "NOM_TIERS": s["NOM_TIERS"],
-                "NUM_DOC": s["NUM_DOC"],
-                "PRIX_EFFECTIF": s["PRIX_EFFECTIF"],
-                "PRIX_REF": med,
-                "VARIATION_PCT": var,
-                "MOTIF": s["MOTIF_SUSPECT"],
-            })
-        unified.sort(key=lambda r: (r["DATE_DOC"] or date.min, r["VARIATION_PCT"] or 0.0), reverse=True)
-        self._all_rows = unified
-        self._apply_filters()
+    def get_row_count(self) -> int:
+        return self._hausses_model.rowCount() + self._suspects_model.rowCount()
 
-    def get_filtered_rows(self) -> list[dict[str, Any]]:
-        return self._filtered
+    def get_hausses_rows(self) -> list[dict[str, Any]]:
+        return self._hausses_filtered
+
+    def get_suspects_rows(self) -> list[dict[str, Any]]:
+        return self._suspects_filtered
 
     def focus_search(self) -> None:
         self.ed_search.setFocus()
@@ -271,35 +321,69 @@ class TabAlerts(QWidget):
 
     def save_ui_state(self) -> None:
         settings.set("alerts/seuil_hausse", self.spn_seuil.value())
-        settings.set_bytes("ui/tab_alerts_hdr_v1", self.table.horizontalHeader().saveState())
+        if self._hausses_chooser is not None:
+            self._hausses_chooser.save_state()
+        if self._suspects_chooser is not None:
+            self._suspects_chooser.save_state()
 
     def restore_ui_state(self) -> None:
         self.sync_threshold_from_settings()
-        data = settings.get_bytes("ui/tab_alerts_hdr_v1")
-        if data is not None:
-            self.table.horizontalHeader().restoreState(data)
+        if self._hausses_chooser is not None:
+            self._hausses_chooser.restore_state()
+        if self._suspects_chooser is not None:
+            self._suspects_chooser.restore_state()
+
+    # ── Logique interne ──
+
+    def _emit_seuil(self) -> None:
+        val = self.spn_seuil.value()
+        settings.set("alerts/seuil_hausse", val)
+        self.threshold_changed.emit(val)
 
     def _apply_filters(self) -> None:
         q = self.ed_search.text().strip().lower()
-        t_filter = self.cmb_type.currentData() or "ALL"
 
-        filtered = []
-        for r in self._all_rows:
-            if t_filter != "ALL" and r["TYPE_ALERTE"] != t_filter:
-                continue
-            if q:
-                hay = f"{r['CODE_PRODUIT']} {r['DESIGNATION']} {r['NOM_TIERS']} {r['NUM_DOC']} {r['MOTIF']}".lower()
-                if q not in hay:
-                    continue
-            filtered.append(r)
+        if q:
+            fh = [
+                r for r in self._hausses_all
+                if q in f"{r['CODE_PRODUIT']} {r['DESIGNATION']} {r['NOM_TIERS']} {r['NUM_DOC']}".lower()
+            ]
+            fs = [
+                r for r in self._suspects_all
+                if q in f"{r['CODE_PRODUIT']} {r['DESIGNATION']} {r['NOM_TIERS']} {r['NUM_DOC']} {r['MOTIF_SUSPECT']}".lower()
+            ]
+        else:
+            fh = list(self._hausses_all)
+            fs = list(self._suspects_all)
 
-        self._filtered = filtered
-        nb_h = sum(1 for r in filtered if r["TYPE_ALERTE"] == "HAUSSE")
-        nb_s = sum(1 for r in filtered if r["TYPE_ALERTE"] == "SUSPECT")
-        self.kpi_total.set_data(str(len(filtered)), "selon filtres actifs", ACCENT)
-        self.kpi_hausses.set_data(str(nb_h), f"seuil ≥ {self.spn_seuil.value():.1f} %", WARNING if nb_h else ACCENT)
-        self.kpi_suspects.set_data(str(nb_s), "< 1 DA, remise ≥ 50 % ou hors norme", DANGER if nb_s else ACCENT)
-        self._model.set_rows(filtered)
+        self._hausses_filtered = fh
+        self._suspects_filtered = fs
+        self._hausses_model.set_rows(fh)
+        self._suspects_model.set_rows(fs)
+
+        self.sub_tabs.setTabText(0, f"Hausses fournisseurs ({fmt_qty(len(fh))})")
+        self.sub_tabs.setTabText(1, f"Anomalies / Prix suspects ({fmt_qty(len(fs))})")
+
+        seuil_txt = f"{self.spn_seuil.value():.1f}".replace(".", ",")
+        self.kpi_hausses.set_data(
+            fmt_qty(len(fh)),
+            f"seuil ≥ {seuil_txt} % vs achat précédent",
+            WARNING if fh else ACCENT,
+        )
+        if fh:
+            top = max(fh, key=lambda r: r["HAUSSE_PCT"])
+            self.kpi_max_hausse.set_data(
+                fmt_pct(top["HAUSSE_PCT"], 1, signed=True),
+                f"{top['DESIGNATION'][:38]} ({top['NOM_TIERS']})",
+                DANGER if top["HAUSSE_PCT"] >= 15.0 else WARNING,
+            )
+        else:
+            self.kpi_max_hausse.set_data("—", "Aucune hausse détectée")
+        self.kpi_suspects.set_data(
+            fmt_qty(len(fs)),
+            "< 1 DA, remise ≥ 50 % ou écart ×5 vs médiane",
+            DANGER if fs else ACCENT,
+        )
 
     def _on_double_click(self, index: QModelIndex) -> None:
         if not index.isValid():

@@ -1,9 +1,9 @@
 """
-Export Excel (.xlsx) mis en forme pour BestPrice :
-- Synthèse globale multi-fournisseurs (avec labo, famille, ventes, couverture, marges)
+Export Excel (.xlsx) mis en forme pour BestPrice (vocabulaire officine harmonisé & paliers `Payée + UG`) :
+- Synthèse globale multi-fournisseurs (avec `Nature écart`, labo, famille, ventes, couverture, marges / PPA)
 - Fiche détaillée d'un produit (comparatif fournisseurs + score + historique)
-- Alertes de prix (hausses + lignes suspectes)
-- Vue fournisseurs (score & indicateurs)
+- Alertes de prix séparées en 2 feuilles dédiées (`Hausses Fournisseurs` + `Prix Suspects`)
+- Vue fournisseurs (score, régularité prix & sous-scores)
 - Liste d'achat (récapitulatif + un bon de commande par fournisseur)
 """
 from __future__ import annotations
@@ -25,20 +25,35 @@ _BEST_FILL = PatternFill(start_color="E6F4EA", end_color="E6F4EA", fill_type="so
 _WARN_FILL = PatternFill(start_color="FCE8E6", end_color="FCE8E6", fill_type="solid")
 
 
-def _format_palier(qte: float, ug: float) -> str:
-    q_s = f"{qte:g}"
+def _format_palier(qte_totale: float, ug: float) -> str:
+    """Notation commerciale d'officine : 'Payées + Gratuites UG' (ex: '10 + 2 UG')."""
     if ug and ug > 0:
-        return f"{q_s} dont {ug:g} UG"
-    return q_s
+        payee = max(0.0, qte_totale - ug)
+        return f"{payee:g} + {ug:g} UG" if payee > 0 else f"{ug:g} UG"
+    return f"{qte_totale:g}"
 
 
-def _style_header(ws, row_idx: int, num_cols: int) -> None:
+def _stability_label(cv_pct: float | None) -> str:
+    if cv_pct is None:
+        return "—"
+    if cv_pct <= 5.0:
+        return "Stable"
+    if cv_pct <= 12.0:
+        return "Variable"
+    return "Instable"
+
+
+def _finalize_table_sheet(ws, header_row: int, num_cols: int, max_width: int = 44) -> None:
     for c in range(1, num_cols + 1):
-        cell = ws.cell(row=row_idx, column=c)
+        cell = ws.cell(row=header_row, column=c)
         cell.fill = _HEADER_FILL
         cell.font = _HEADER_FONT
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    ws.row_dimensions[row_idx].height = 26
+    ws.row_dimensions[header_row].height = 26
+    ws.freeze_panes = f"A{header_row + 1}"
+    if ws.max_row >= header_row:
+        ws.auto_filter.ref = f"A{header_row}:{get_column_letter(num_cols)}{ws.max_row}"
+    _autosize_columns(ws, max_width=max_width)
 
 
 def _autosize_columns(ws, max_width: int = 44) -> None:
@@ -74,7 +89,7 @@ def export_global_excel(filepath: str, rows: list[dict[str, Any]], meta: dict[st
     ws = wb.active
     ws.title = "Synthèse Globale"
 
-    ws["A1"] = "BestPrice — Comparatif Fournisseurs & Meilleurs Prix d'Achat"
+    ws["A1"] = "BestPrice — Comparatif Fournisseurs & Opportunités d'Économies"
     ws["A1"].font = _TITLE_FONT
     ws["A2"] = (
         f"Période : {meta.get('date_debut')} au {meta.get('date_fin')} | "
@@ -96,26 +111,25 @@ def export_global_excel(filepath: str, rows: list[dict[str, Any]], meta: dict[st
         "Vente / jour",
         "Couverture (j)",
         "Nb Fourn.",
-        "Meilleur Fourn. (PMP)",
-        "Meilleur PMP (DA)",
-        "Marge Meilleur (%)",
+        "Dernier Fourn.",
+        "Dernier Prix Net (DA)",
+        "Marge / PPA Dernier (%)",
+        "Date Dernier Achat",
+        "Meilleur Fourn.",
+        "Meilleur Prix Moy. Net (DA)",
+        "Marge / PPA Meilleur (%)",
+        "Écart Unit. (DA)",
+        "Écart (%)",
+        "Nature Écart",
+        "Économie Potentielle (DA)",
         "Record Min (DA)",
         "Fourn. Record Min",
-        "Palier Record Min",
-        "Dernier Fourn.",
-        "Dernier Prix (DA)",
-        "Marge Dernier (%)",
-        "Date Dernier Achat",
-        "Écart Dernier vs Meilleur (DA)",
-        "Écart (%)",
+        "Palier Record Min (Payée + UG)",
         "Qté Période",
         "Dont UG",
-        "Économie Potentielle (DA)",
     ]
-    start_row = 4
     ws.append([])
     ws.append(headers)
-    _style_header(ws, start_row, len(headers))
 
     for r in rows:
         m_best = r.get("MARGE_MEILLEUR_PCT")
@@ -131,39 +145,39 @@ def export_global_excel(filepath: str, rows: list[dict[str, Any]], meta: dict[st
             r.get("VENTE_JOUR", 0.0),
             round(r["COUVERTURE_J"], 1) if r.get("COUVERTURE_J") is not None else None,
             r["NB_FOURNISSEURS"],
-            r["BEST_PMP_NOM"],
-            r["BEST_PMP"],
-            (m_best / 100.0) if m_best is not None else None,
-            r["MIN_PRIX"],
-            r["MIN_TIERS_NOM"],
-            _format_palier(r["MIN_QTE"], r["MIN_UG"]),
             r["LAST_NOM"],
             r["LAST_PRIX"],
             (m_last / 100.0) if m_last is not None else None,
             r["LAST_DATE"],
+            r["BEST_PMP_NOM"],
+            r["BEST_PMP"],
+            (m_best / 100.0) if m_best is not None else None,
             r["ECART_LAST_VS_BEST_DA"],
             r["ECART_LAST_VS_BEST_PCT"] / 100.0,
+            r.get("NATURE_ECART", ""),
+            r["ECONOMIE_POTENTIELLE"],
+            r["MIN_PRIX"],
+            r["MIN_TIERS_NOM"],
+            _format_palier(r["MIN_QTE"], r["MIN_UG"]),
             r["QTE_TOTALE_PERIODE"],
             r["QTE_UG_PERIODE"],
-            r["ECONOMIE_POTENTIELLE"],
         ])
         cur = ws.max_row
-        for col_idx in (12, 14, 18, 21, 25):
+        for col_idx in (12, 16, 18, 21, 22):
             ws.cell(cur, col_idx).number_format = "#,##0.00"
-        for col_idx in (6, 7, 8, 9, 23, 24):
+        for col_idx in (6, 7, 8, 9, 25, 26):
             ws.cell(cur, col_idx).number_format = "#,##0.##"
-        for col_idx in (13, 19, 22):
+        for col_idx in (13, 17, 19):
             ws.cell(cur, col_idx).number_format = "0.0%"
-        ws.cell(cur, 20).number_format = "yyyy-mm-dd"
-        if r["ECART_LAST_VS_BEST_DA"] > 0.01:
-            ws.cell(cur, 21).fill = _WARN_FILL
-            ws.cell(cur, 22).fill = _WARN_FILL
-        else:
-            ws.cell(cur, 21).fill = _BEST_FILL
+        ws.cell(cur, 14).number_format = "yyyy-mm-dd"
+        if r.get("NATURE_CODE") == "SURCOUT_DIRECT":
+            for col_idx in (18, 19, 20):
+                ws.cell(cur, col_idx).fill = _WARN_FILL
+        elif r["ECART_LAST_VS_BEST_DA"] <= 0.01:
+            ws.cell(cur, 18).fill = _BEST_FILL
+            ws.cell(cur, 20).fill = _BEST_FILL
 
-    ws.freeze_panes = f"A{start_row + 1}"
-    ws.auto_filter.ref = f"A{start_row}:{get_column_letter(len(headers))}{ws.max_row}"
-    _autosize_columns(ws)
+    _finalize_table_sheet(ws, 4, len(headers))
     wb.save(filepath)
 
 
@@ -174,7 +188,7 @@ def export_product_excel(
     history: list[dict[str, Any]],
     meta: dict[str, Any],
 ) -> None:
-    """Exporte la fiche comparative d'un produit (2 onglets : Fournisseurs + Historique)."""
+    """Exporte la fiche comparative d'un produit (2 feuilles : Comparatif Fournisseurs + Historique Achats)."""
     wb = Workbook()
 
     ws1 = wb.active
@@ -194,24 +208,22 @@ def export_product_excel(
         "Fournisseur",
         "Score (/100)",
         "Type",
-        "PMP Effectif (DA)",
-        "Meilleur Prix Min (DA)",
-        "Palier Min",
-        "Dernier Prix (DA)",
-        "Date Dernier",
-        "PU Brut Moy. (DA)",
-        "% UG Moy.",
-        "% Gain / PPA",
-        "Nb Achats",
-        "Qté Totale",
-        "Qté UG",
-        "Péremp. Moy. (mois)",
+        "Prix Moyen Net (DA)",
         "Écart vs N°1 (DA)",
         "Écart vs N°1 (%)",
+        "Dernier Prix Net (DA)",
+        "Date Dernier",
+        "Meilleur Prix Min (DA)",
+        "Palier Min (Payée + UG)",
+        "Prix Facturé Moy. (DA)",
+        "% UG Moy.",
+        "Marge / PPA (%)",
+        "Nb Achats",
+        "Volume Reçu (Payée + UG)",
+        "Péremp. Moy. (mois)",
     ]
     ws1.append([])
     ws1.append(h1)
-    _style_header(ws1, 4, len(h1))
 
     for s in suppliers:
         ws1.append([
@@ -220,34 +232,31 @@ def export_product_excel(
             s.get("SCORE"),
             s["CODE_TYPE"],
             s["PMP_EFFECTIF"],
-            s["MIN_PRIX"],
-            _format_palier(s["MIN_QTE"], s["MIN_UG"]),
+            s["ECART_VS_BEST_DA"],
+            s["ECART_VS_BEST_PCT"] / 100.0,
             s["LAST_PRIX"],
             s["LAST_DATE"],
+            s["MIN_PRIX"],
+            _format_palier(s["MIN_QTE"], s["MIN_UG"]),
             s["PU_BRUT_MOY"],
             s["PCT_UG_MOY"] / 100.0,
             (s["GAIN_PPA_PCT"] / 100.0) if s["GAIN_PPA_PCT"] is not None else None,
             s["NB_ACHATS"],
-            s["QTE_TOTALE"],
-            s["QTE_UG"],
+            _format_palier(s["QTE_TOTALE"], s["QTE_UG"]),
             round(s["PEREMPTION_MOY_MOIS"], 1) if s["PEREMPTION_MOY_MOIS"] is not None else None,
-            s["ECART_VS_BEST_DA"],
-            s["ECART_VS_BEST_PCT"] / 100.0,
         ])
         cur = ws1.max_row
         ws1.cell(cur, 3).number_format = "0.0"
-        for c in (5, 6, 8, 10, 17):
+        for c in (5, 6, 8, 10, 12):
             ws1.cell(cur, c).number_format = "#,##0.00"
-        for c in (11, 12, 18):
+        for c in (7, 13, 14):
             ws1.cell(cur, c).number_format = "0.0%"
         ws1.cell(cur, 9).number_format = "yyyy-mm-dd"
         if s["RANG"] == 1:
             for c in range(1, len(h1) + 1):
                 ws1.cell(cur, c).fill = _BEST_FILL
 
-    ws1.freeze_panes = "A5"
-    ws1.auto_filter.ref = f"A4:{get_column_letter(len(h1))}{ws1.max_row}"
-    _autosize_columns(ws1)
+    _finalize_table_sheet(ws1, 4, len(h1))
 
     ws2 = wb.create_sheet("Historique Achats")
     ws2["A1"] = f"Historique des achats — {product_info['DESIGNATION']}"
@@ -257,22 +266,22 @@ def export_product_excel(
         "Type",
         "N° Doc",
         "Fournisseur",
-        "Qté Totale",
+        "Qté (Payée + UG)",
+        "Qté Totale Reçue",
         "Qté Payée",
         "Bonus UG",
         "% UG",
-        "PU Brut (DA)",
-        "Prix Effectif (DA)",
+        "Prix Facturé (DA)",
+        "Prix Net Réel (DA)",
         "PPA (DA)",
         "Péremption",
         "Durée Vie (mois)",
         "Tx Rist. Ligne (%)",
         "TVA (%)",
-        "Suspect / Motif",
+        "Statut / Motif",
     ]
     ws2.append([])
     ws2.append(h2)
-    _style_header(ws2, 3, len(h2))
 
     for row in history:
         ws2.append([
@@ -280,6 +289,7 @@ def export_product_excel(
             row["TYPE_DOC"],
             row["NUM_DOC"],
             row["NOM_TIERS"],
+            _format_palier(row["QTE_TOTALE"], row["QTE_UG"]),
             row["QTE_TOTALE"],
             row["QTE_PAYEE"],
             row["QTE_UG"],
@@ -291,78 +301,130 @@ def export_product_excel(
             round(row["MOIS_PEREMPTION"], 1) if row["MOIS_PEREMPTION"] is not None else None,
             row.get("TAUX_RIST", 0.0),
             row["MAX_TAUX_TVA"],
-            row.get("MOTIF_SUSPECT", "") if row.get("SUSPECT") else "",
+            row.get("MOTIF_SUSPECT", "") if row.get("SUSPECT") else "Valide",
         ])
         cur = ws2.max_row
         ws2.cell(cur, 1).number_format = "yyyy-mm-dd"
-        ws2.cell(cur, 12).number_format = "yyyy-mm-dd"
-        ws2.cell(cur, 8).number_format = "0.0%"
-        for c in (9, 10, 11):
+        ws2.cell(cur, 13).number_format = "yyyy-mm-dd"
+        ws2.cell(cur, 9).number_format = "0.0%"
+        for c in (10, 11, 12):
             ws2.cell(cur, c).number_format = "#,##0.00"
         if row.get("SUSPECT"):
-            ws2.cell(cur, 10).fill = _WARN_FILL
-            ws2.cell(cur, 16).fill = _WARN_FILL
+            ws2.cell(cur, 11).fill = _WARN_FILL
+            ws2.cell(cur, 17).fill = _WARN_FILL
 
-    ws2.freeze_panes = "A4"
-    ws2.auto_filter.ref = f"A3:{get_column_letter(len(h2))}{ws2.max_row}"
-    _autosize_columns(ws2)
-
+    _finalize_table_sheet(ws2, 3, len(h2))
     wb.save(filepath)
 
 
-def export_alerts_excel(filepath: str, rows: list[dict[str, Any]], meta: dict[str, Any]) -> None:
-    """Exporte l'onglet Alertes Prix vers un fichier .xlsx."""
+def export_alerts_excel(
+    filepath: str,
+    hausses: list[dict[str, Any]],
+    suspects: list[dict[str, Any]],
+    meta: dict[str, Any],
+) -> None:
+    """
+    Exporte l'onglet Alertes Prix en 2 feuilles dédiées et sans colonnes ambiguës :
+      - Feuille 1 : 'Hausses Fournisseurs'
+      - Feuille 2 : 'Prix Suspects'
+    """
     wb = Workbook()
-    ws = wb.active
-    ws.title = "Alertes Prix"
 
-    ws["A1"] = "BestPrice — Alertes de Hausse & Prix Suspects"
-    ws["A1"].font = _TITLE_FONT
-    ws["A2"] = (
+    # Feuille 1 : Hausses Fournisseurs
+    ws_h = wb.active
+    ws_h.title = "Hausses Fournisseurs"
+    ws_h["A1"] = "BestPrice — Hausses de Prix par Fournisseur"
+    ws_h["A1"].font = _TITLE_FONT
+    ws_h["A2"] = (
         f"Période : {meta.get('date_debut')} au {meta.get('date_fin')} | "
-        f"Seuil hausse : {meta.get('seuil_hausse', 5)}% | Alertes : {len(rows)}"
+        f"Seuil hausse : ≥ {meta.get('seuil_hausse', 5)} % | Hausses : {len(hausses)}"
     )
-    ws["A2"].font = _META_FONT
+    ws_h["A2"].font = _META_FONT
 
-    headers = [
-        "Type",
-        "Date",
+    h_headers = [
+        "Date Dernier Achat",
         "Code Produit",
         "Désignation",
         "Fournisseur",
         "N° Doc",
-        "Prix Actuel (DA)",
-        "Réf. Préc./Médiane (DA)",
-        "Variation / Taux (%)",
-        "Détail / Motif",
+        "Ancien Prix Net (DA)",
+        "Date Ancien Achat",
+        "Nouveau Prix Net (DA)",
+        "Hausse (%)",
+        "Écart Unitaire (DA)",
+        "Qté Achetée (Payée + UG)",
     ]
-    ws.append([])
-    ws.append(headers)
-    _style_header(ws, 4, len(headers))
-
-    for r in rows:
-        ws.append([
-            r["TYPE_ALERTE"],
+    ws_h.append([])
+    ws_h.append(h_headers)
+    for r in hausses:
+        ec_da = r.get("ECART_DA", r["PRIX_EFFECTIF"] - r["PRIX_PREC"])
+        ws_h.append([
             r["DATE_DOC"],
             r["CODE_PRODUIT"],
             r["DESIGNATION"],
             r["NOM_TIERS"],
             r["NUM_DOC"],
+            r["PRIX_PREC"],
+            r["DATE_PREC"],
             r["PRIX_EFFECTIF"],
-            r["PRIX_REF"],
-            (r["VARIATION_PCT"] / 100.0) if r["VARIATION_PCT"] is not None else None,
-            r["MOTIF"],
+            r["HAUSSE_PCT"] / 100.0,
+            ec_da,
+            _format_palier(r["QTE_TOTALE"], r["QTE_UG"]),
         ])
-        cur = ws.max_row
-        ws.cell(cur, 2).number_format = "yyyy-mm-dd"
-        ws.cell(cur, 7).number_format = "#,##0.00"
-        ws.cell(cur, 8).number_format = "#,##0.00"
-        ws.cell(cur, 9).number_format = "+0.0%;-0.0%;0.0%"
-        ws.cell(cur, 1).fill = _WARN_FILL
+        cur = ws_h.max_row
+        ws_h.cell(cur, 1).number_format = "yyyy-mm-dd"
+        ws_h.cell(cur, 7).number_format = "yyyy-mm-dd"
+        for c in (6, 8, 10):
+            ws_h.cell(cur, c).number_format = "#,##0.00"
+        ws_h.cell(cur, 9).number_format = "+0.0%;-0.0%;0.0%"
+        ws_h.cell(cur, 9).fill = _WARN_FILL
+    _finalize_table_sheet(ws_h, 4, len(h_headers))
 
-    ws.freeze_panes = "A5"
-    ws.auto_filter.ref = f"A4:{get_column_letter(len(headers))}{ws.max_row}"
-    _autosize_columns(ws)
+    # Feuille 2 : Prix Suspects / Anomalies
+    ws_s = wb.create_sheet("Prix Suspects")
+    ws_s["A1"] = "BestPrice — Anomalies de Saisie & Prix Suspects"
+    ws_s["A1"].font = _TITLE_FONT
+    ws_s["A2"] = (
+        f"Période : {meta.get('date_debut')} au {meta.get('date_fin')} | "
+        f"Anomalies détectées : {len(suspects)}"
+    )
+    ws_s["A2"].font = _META_FONT
+
+    s_headers = [
+        "Date",
+        "Code Produit",
+        "Désignation",
+        "Fournisseur",
+        "N° Doc",
+        "Qté (Payée + UG)",
+        "Prix Facturé (DA)",
+        "Prix Net Réel (DA)",
+        "Médiane Produit (DA)",
+        "Motif de l'Anomalie",
+    ]
+    ws_s.append([])
+    ws_s.append(s_headers)
+    for r in suspects:
+        ws_s.append([
+            r["DATE_DOC"],
+            r["CODE_PRODUIT"],
+            r["DESIGNATION"],
+            r["NOM_TIERS"],
+            r["NUM_DOC"],
+            _format_palier(r["QTE_TOTALE"], r["QTE_UG"]),
+            r["PU_BRUT"],
+            r["PRIX_EFFECTIF"],
+            r["PRIX_MEDIAN"],
+            r["MOTIF_SUSPECT"],
+        ])
+        cur = ws_s.max_row
+        ws_s.cell(cur, 1).number_format = "yyyy-mm-dd"
+        for c in (7, 8, 9):
+            ws_s.cell(cur, c).number_format = "#,##0.00"
+        ws_s.cell(cur, 8).fill = _WARN_FILL
+        ws_s.cell(cur, 10).fill = _WARN_FILL
+    _finalize_table_sheet(ws_s, 4, len(s_headers))
+
     wb.save(filepath)
 
 
@@ -372,7 +434,7 @@ def export_suppliers_excel(filepath: str, rows: list[dict[str, Any]], meta: dict
     ws = wb.active
     ws.title = "Vue Fournisseurs"
 
-    ws["A1"] = "BestPrice — Comparatif & Score de Fiabilité Fournisseurs"
+    ws["A1"] = "BestPrice — Comparatif & Score de Performance Fournisseurs"
     ws["A1"].font = _TITLE_FONT
     ws["A2"] = (
         f"Période : {meta.get('date_debut')} au {meta.get('date_fin')} | "
@@ -388,27 +450,27 @@ def export_suppliers_excel(filepath: str, rows: list[dict[str, Any]], meta: dict
         "Type",
         "Produits",
         "Multi-fourn.",
-        "Moins cher",
+        "Nb N°1",
         "% Moins cher",
         "Écart moy. (%)",
-        "Montant Payé (DA)",
-        "Qté Totale",
-        "Qté UG",
+        "Montant Achats Nets (DA)",
+        "Qté Totale Reçue",
+        "Dont UG",
         "% UG moy.",
         "Péremp. moy. (mois)",
-        "Stab. CV (%)",
-        "Mois actifs",
+        "Régularité Prix",
+        "CV Prix (%)",
+        "Mois Actifs",
         "Nb Docs",
         "Dernier Achat",
-        "S.Prix",
-        "S.Péremp",
-        "S.UG",
-        "S.Régul",
-        "S.Stab",
+        "Score Prix (/100)",
+        "Score Péremp. (/100)",
+        "Score UG (/100)",
+        "Score Activité (/100)",
+        "Score Régul. Prix (/100)",
     ]
     ws.append([])
     ws.append(headers)
-    _style_header(ws, 4, len(headers))
 
     for r in rows:
         ws.append([
@@ -427,6 +489,7 @@ def export_suppliers_excel(filepath: str, rows: list[dict[str, Any]], meta: dict
             r["UG_TOTAL"],
             r["PCT_UG"] / 100.0,
             round(r["PEREMPTION_MOY"], 1) if r["PEREMPTION_MOY"] is not None else None,
+            _stability_label(r["CV_MOY_PCT"]),
             round(r["CV_MOY_PCT"], 1) if r["CV_MOY_PCT"] is not None else None,
             r["NB_MOIS"],
             r["NB_DOCS"],
@@ -443,14 +506,12 @@ def export_suppliers_excel(filepath: str, rows: list[dict[str, Any]], meta: dict
         ws.cell(cur, 10).number_format = "0.0%"
         ws.cell(cur, 11).number_format = "#,##0.00"
         ws.cell(cur, 14).number_format = "0.0%"
-        ws.cell(cur, 19).number_format = "yyyy-mm-dd"
+        ws.cell(cur, 20).number_format = "yyyy-mm-dd"
         if r["RANG"] <= 3:
             for c in range(1, 5):
                 ws.cell(cur, c).fill = _BEST_FILL
 
-    ws.freeze_panes = "A5"
-    ws.auto_filter.ref = f"A4:{get_column_letter(len(headers))}{ws.max_row}"
-    _autosize_columns(ws)
+    _finalize_table_sheet(ws, 4, len(headers))
     wb.save(filepath)
 
 
@@ -487,7 +548,6 @@ def export_order_list(filepath: str, lines: list[dict[str, Any]], meta: dict[str
     ]
     ws_rec.append([])
     ws_rec.append(rec_headers)
-    _style_header(ws_rec, 4, len(rec_headers))
 
     grand_articles = 0
     grand_qty = 0
@@ -516,7 +576,7 @@ def export_order_list(filepath: str, lines: list[dict[str, Any]], meta: dict[str
         ws_rec.cell(tot_row, c).fill = _BEST_FILL
     ws_rec.cell(tot_row, 4).number_format = "#,##0.00"
     ws_rec.cell(tot_row, 5).number_format = "#,##0.00"
-    _autosize_columns(ws_rec)
+    _finalize_table_sheet(ws_rec, 4, len(rec_headers))
 
     used_names = {"récapitulatif"}
     f_headers = [
@@ -524,8 +584,8 @@ def export_order_list(filepath: str, lines: list[dict[str, Any]], meta: dict[str
         "Désignation",
         "Code-barres",
         "Qté à Commander",
-        "PU Estimé (DA)",
-        "Source Prix",
+        "PU Net Estimé (DA)",
+        "Condition / Source Prix",
         "Total Estimé (DA)",
         "Stock Actuel",
         "Vente / jour",
@@ -541,7 +601,6 @@ def export_order_list(filepath: str, lines: list[dict[str, Any]], meta: dict[str
         ws["A2"].font = _META_FONT
         ws.append([])
         ws.append(f_headers)
-        _style_header(ws, 4, len(f_headers))
 
         for x in sorted(items, key=lambda it: it["DESIGNATION"]):
             ws.append([
@@ -573,8 +632,7 @@ def export_order_list(filepath: str, lines: list[dict[str, Any]], meta: dict[str
             ws.cell(tr, c).fill = _BEST_FILL
         ws.cell(tr, 7).number_format = "#,##0.00"
         ws.cell(tr, 11).number_format = "#,##0.00"
-        ws.freeze_panes = "A5"
+        _finalize_table_sheet(ws, 4, len(f_headers))
         ws.auto_filter.ref = f"A4:{get_column_letter(len(f_headers))}{tr - 1}"
-        _autosize_columns(ws)
 
     wb.save(filepath)

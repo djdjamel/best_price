@@ -9,6 +9,13 @@ from typing import Any
 from analytics.simulator import simulate_quantity
 
 
+def _format_commercial_palier(qte_totale: float, ug: float) -> str:
+    if ug > 0:
+        payee = max(0.0, qte_totale - ug)
+        return f"{payee:g} + {ug:g} UG" if payee > 0 else f"{ug:g} UG"
+    return f"{qte_totale:g}"
+
+
 def suggest_order_quantity(
     vente_jour: float,
     stock_actuel: float,
@@ -32,19 +39,16 @@ def estimate_line_price(
     exclude_suspects: bool = True,
 ) -> tuple[float, str]:
     """
-    Estime le prix unitaire pour `qty` unités chez `code_tiers` à partir du simulateur de paliers.
+    Estime le prix unitaire net pour `qty` unités chez `code_tiers` à partir du simulateur de paliers.
     Si aucun palier <= qty n'existe, retombe sur le dernier achat non suspect de ce fournisseur
     (ou `fallback_price`).
     """
     sim = simulate_quantity(max(qty, 1), history_rows, exclude_suspects=exclude_suspects)
     match = next((s for s in sim if s["CODE_TIERS"] == code_tiers), None)
     if match and match["ATTEINT"]:
-        ug = match["PALIER_UG"]
-        q = match["PALIER_QTE"]
-        palier_txt = f"{q:g} dont {ug:g} UG" if ug > 0 else f"{q:g}"
+        palier_txt = _format_commercial_palier(match["PALIER_QTE"], match["PALIER_UG"])
         return float(match["PRIX_UNITAIRE"]), f"Palier {palier_txt}"
 
-    # Repli sur le dernier achat chez ce fournisseur (hors suspect si demandé)
     fourn_rows = [
         r for r in history_rows
         if r["CODE_TIERS"] == code_tiers and (not exclude_suspects or not r.get("SUSPECT", 0))
@@ -52,4 +56,4 @@ def estimate_line_price(
     if fourn_rows:
         return float(fourn_rows[0]["PRIX_EFFECTIF"]), "Dernier achat (palier non atteint)"
 
-    return float(fallback_price), "PMP référence"
+    return float(fallback_price), "Prix moy. réf."

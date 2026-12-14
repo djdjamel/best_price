@@ -1,5 +1,6 @@
 """
-Thème sombre global, widgets partagés (KpiCard, NumericTableItem) et dialogue BDD.
+Thème sombre global, palette, widgets graphiques partagés (KpiCard, NumericTableItem)
+et formateurs numériques français orientés officine (prix unitaires, montants, paliers UG, stabilité, marges PPA).
 """
 from __future__ import annotations
 
@@ -8,26 +9,21 @@ from typing import Any
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
-    QDialog,
-    QDialogButtonBox,
-    QFormLayout,
     QFrame,
-    QHBoxLayout,
     QLabel,
-    QLineEdit,
-    QPushButton,
     QSizePolicy,
     QTableWidgetItem,
     QVBoxLayout,
 )
 
-from database.connection import get_active_config, set_active_config, test_connection
+import settings
 
 BG_MAIN = "#1e1e2e"
 BG_CARD = "#2a2a3e"
 BG_INPUT = "#313145"
 BG_ALT = "#242436"
 ACCENT = "#7c6af7"
+INFO = "#4cc9f0"
 TEXT_MAIN = "#e6e6fa"
 TEXT_DIM = "#9898b8"
 BORDER = "#3a3a55"
@@ -49,6 +45,11 @@ QFrame#card {{
     background-color: {BG_CARD};
     border: 1px solid {BORDER};
     border-radius: 8px;
+}}
+QFrame#subbar {{
+    background-color: {BG_CARD};
+    border: 1px solid {BORDER};
+    border-radius: 6px;
 }}
 QFrame#toolbar {{
     background-color: {BG_CARD};
@@ -98,6 +99,19 @@ QPushButton#primary {{
 QPushButton#primary:hover {{
     background-color: #8d7df9;
 }}
+QMenu {{
+    background-color: {BG_CARD};
+    color: {TEXT_MAIN};
+    border: 1px solid {BORDER};
+    padding: 4px;
+}}
+QMenu::item {{
+    padding: 5px 22px 5px 24px;
+    border-radius: 4px;
+}}
+QMenu::item:selected {{
+    background-color: #3a3a54;
+}}
 QTabWidget::pane {{
     border: 1px solid {BORDER};
     border-radius: 6px;
@@ -140,16 +154,56 @@ QCheckBox {{
 """
 
 
-def fmt_money(val: float | None, suffix: str = " DA") -> str:
+def _fr_number(val: float, decimals: int, signed: bool = False) -> str:
+    fmt = f"{val:+,.{decimals}f}" if signed else f"{val:,.{decimals}f}"
+    return fmt.replace(",", " ").replace(".", ",")
+
+
+def fmt_price(val: float | None, signed: bool = False, with_unit: bool = False) -> str:
+    """Prix unitaire (ou petit écart unitaire) : toujours 2 décimales, virgule française, sans 'DA' par défaut."""
     if val is None:
         return "—"
-    return f"{val:,.2f}{suffix}".replace(",", " ")
+    suffix = " DA" if with_unit else ""
+    return f"{_fr_number(val, 2, signed=signed)}{suffix}"
+
+
+def fmt_amount(val: float | None, signed: bool = False, with_unit: bool = False) -> str:
+    """
+    Montant agrégé (total commande, CA fournisseur, économie potentielle) :
+    - 0 décimale à partir de 1 000 DA ou lorsque les centimes sont nuls (évite le bruit visuel ',00')
+    - 2 décimales sous 1 000 DA s'il y a des centimes non nuls.
+    """
+    if val is None:
+        return "—"
+    has_cents = abs(val - round(val)) >= 0.005
+    decimals = 0 if (abs(val) >= 1000.0 or not has_cents) else 2
+    v = round(val) if decimals == 0 else val
+    suffix = " DA" if with_unit else ""
+    return f"{_fr_number(float(v), decimals, signed=signed)}{suffix}"
+
+
+def fmt_money(val: float | None, suffix: str = " DA") -> str:
+    """Raccourci pour cartes KPI et info-bulles avec devise explicite."""
+    if val is None:
+        return "—"
+    return f"{_fr_number(val, 2)}{suffix}"
+
+
+def fmt_pct(val: float | None, decimals: int = 1, signed: bool = False) -> str:
+    """Pourcentage formaté en français (ex: '12,4 %' ou '+5,2 %')."""
+    if val is None:
+        return "—"
+    return f"{_fr_number(val, decimals, signed=signed)} %"
 
 
 def fmt_qty(val: float | None) -> str:
+    """Quantité entière sans décimale inutile, ou jusqu'à 2 décimales avec virgule."""
     if val is None:
         return "—"
-    return f"{val:,.2f}".rstrip("0").rstrip(".").replace(",", " ") if val % 1 else f"{int(val):,}".replace(",", " ")
+    if abs(val - round(val)) < 1e-6:
+        return f"{int(round(val)):,}".replace(",", " ")
+    s = f"{val:,.2f}".rstrip("0").rstrip(".")
+    return s.replace(",", " ").replace(".", ",")
 
 
 def fmt_date(val: date | datetime | None) -> str:
@@ -158,12 +212,59 @@ def fmt_date(val: date | datetime | None) -> str:
     return val.strftime("%d/%m/%Y")
 
 
-def fmt_palier(qte: float | None, ug: float | None) -> str:
-    if qte is None:
+def fmt_palier(qte_totale: float | None, ug: float | None) -> str:
+    """
+    Notation commerciale d'officine : 'Payées + Gratuites UG' (ex: '10 + 2 UG').
+    Dans XpertPharm5, qte_totale = payées + ug.
+    """
+    if qte_totale is None:
         return "—"
-    if ug and ug > 0:
-        return f"{fmt_qty(qte)} (dont {fmt_qty(ug)} UG)"
-    return fmt_qty(qte)
+    ug_v = ug or 0.0
+    if ug_v > 0:
+        payee = max(0.0, qte_totale - ug_v)
+        if payee > 0:
+            return f"{fmt_qty(payee)} + {fmt_qty(ug_v)} UG"
+        return f"{fmt_qty(ug_v)} UG"
+    return fmt_qty(qte_totale)
+
+
+def fmt_palier_tooltip(qte_totale: float | None, ug: float | None) -> str:
+    """Explication complète d'un palier au survol."""
+    if qte_totale is None:
+        return ""
+    ug_v = ug or 0.0
+    payee = max(0.0, qte_totale - ug_v)
+    if ug_v > 0:
+        return f"{fmt_qty(payee)} payée(s) + {fmt_qty(ug_v)} gratuite(s) UG = {fmt_qty(qte_totale)} reçue(s)"
+    return f"{fmt_qty(qte_totale)} payée(s) (sans bonus UG)"
+
+
+def fmt_stability(cv_pct: float | None) -> tuple[str, str, str]:
+    """
+    Traduit le coefficient de variation statistique (CV %) en libellé métier lisible.
+    Retourne (texte_affiché, couleur_hex, info_bulle).
+    """
+    if cv_pct is None:
+        return ("—", TEXT_DIM, "Non calculable (moins de 2 achats répétés sur un même produit)")
+    seuil_stable = float(settings.get("thresholds/cv_stable_pct", 5.0))
+    seuil_var = float(settings.get("thresholds/cv_variable_pct", 12.0))
+    cv_txt = fmt_pct(cv_pct, 1)
+    if cv_pct <= seuil_stable:
+        return ("Stable", SUCCESS, f"Prix réguliers (variation CV = {cv_txt} ≤ {fmt_pct(seuil_stable, 1)})")
+    if cv_pct <= seuil_var:
+        return ("Variable", WARNING, f"Variation modérée des prix (CV = {cv_txt})")
+    return ("Instable", DANGER, f"Forte variation des prix (CV = {cv_txt} > {fmt_pct(seuil_var, 1)})")
+
+
+def fmt_marge_ppa(marge_pct: float | None, ppa: float | None = None) -> tuple[str, str]:
+    """
+    Affichage unifié de la Marge / PPA (%) = (PPA - Prix net) / PPA.
+    Gère proprement les produits parapharmacie / hors PPA (PPA <= 0).
+    """
+    if marge_pct is None or (ppa is not None and ppa <= 0.0):
+        return ("—", "Hors PPA / PPA non renseigné (0 DA)")
+    ppa_info = f" (dernier PPA : {fmt_price(ppa, with_unit=True)})" if ppa and ppa > 0 else ""
+    return (fmt_pct(marge_pct, 1), f"Marge sur PPA = (PPA − Prix net) / PPA{ppa_info}")
 
 
 class NumericTableItem(QTableWidgetItem):
@@ -221,80 +322,8 @@ class KpiCard(QFrame):
         layout.addWidget(self.lbl_value)
         layout.addWidget(self.lbl_sub)
 
-    def set_data(self, value: str, sub: str = "", color: str = TEXT_MAIN) -> None:
+    def set_data(self, value: str, sub: str = "", color: str = TEXT_MAIN, tooltip: str = "") -> None:
         self.lbl_value.setText(value)
         self.lbl_value.setStyleSheet(f"color: {color}; font-size: 13pt; font-weight: 700; background: transparent;")
         self.lbl_sub.setText(sub)
-
-
-class DbConfigDialog(QDialog):
-    """Dialogue de visualisation / modification des paramètres SQL Server."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Configuration SQL Server — BestPrice")
-        self.setMinimumWidth(440)
-        cfg = get_active_config()
-
-        layout = QVBoxLayout(self)
-        form = QFormLayout()
-        form.setSpacing(8)
-
-        self.ed_server = QLineEdit(cfg.get("resolved_server") or cfg.get("server", ""))
-        self.ed_db = QLineEdit(cfg.get("database", ""))
-        self.ed_user = QLineEdit(cfg.get("username", ""))
-        self.ed_pwd = QLineEdit(cfg.get("password", ""))
-        self.ed_pwd.setEchoMode(QLineEdit.EchoMode.Password)
-
-        form.addRow("Serveur SQL :", self.ed_server)
-        form.addRow("Base de données :", self.ed_db)
-        form.addRow("Utilisateur :", self.ed_user)
-        form.addRow("Mot de passe :", self.ed_pwd)
-        layout.addLayout(form)
-
-        if cfg.get("is_fallback"):
-            note = QLabel(
-                f"Note : bdd2.txt indique '{cfg.get('server')}' (injoignable) ; "
-                f"repli actif sur '{cfg.get('resolved_server')}'."
-            )
-            note.setWordWrap(True)
-            note.setStyleSheet(f"color: {WARNING}; font-size: 8.5pt;")
-            layout.addWidget(note)
-
-        self.lbl_status = QLabel("")
-        self.lbl_status.setWordWrap(True)
-        layout.addWidget(self.lbl_status)
-
-        btn_row = QHBoxLayout()
-        self.btn_test = QPushButton("Tester la connexion")
-        self.btn_test.clicked.connect(self._on_test)
-        btn_row.addWidget(self.btn_test)
-        btn_row.addStretch()
-
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(self._on_accept)
-        buttons.rejected.connect(self.reject)
-        btn_row.addWidget(buttons)
-        layout.addLayout(btn_row)
-
-    def _on_test(self) -> None:
-        ok, msg = test_connection(
-            self.ed_server.text(),
-            self.ed_db.text(),
-            self.ed_user.text(),
-            self.ed_pwd.text(),
-        )
-        color = SUCCESS if ok else DANGER
-        self.lbl_status.setStyleSheet(f"color: {color};")
-        self.lbl_status.setText(msg)
-
-    def _on_accept(self) -> None:
-        set_active_config({
-            "server": self.ed_server.text(),
-            "database": self.ed_db.text(),
-            "username": self.ed_user.text(),
-            "password": self.ed_pwd.text(),
-        })
-        self.accept()
+        self.setToolTip(tooltip)

@@ -1,7 +1,7 @@
 """
 Point d'entrée de l'application interactive BestPrice.
 Supporte `--selftest` pour vérifier de bout en bout (avec les vraies données SQL Server)
-l'intégralité des 5 onglets, le graphique, le simulateur, la liste d'achat et l'export Excel.
+l'intégralité des 5 onglets, le graphique, le simulateur, le compteur de liste d'achat et l'export Excel.
 """
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ if str(_ROOT) not in sys.path:
 def _run_selftest() -> int:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     with tempfile.TemporaryDirectory() as tmp_data:
-        # Isole settings.ini, conn_cache.json et order_list.json pour ne rien altérer en AppData réel
         os.environ["BESTPRICE_DATA_DIR"] = tmp_data
 
         from PyQt6.QtCore import QTimer
@@ -57,10 +56,13 @@ def _run_selftest() -> int:
                     if win.lbl_db.text().startswith("BDD hors ligne"):
                         _fail(win.status_bar.currentMessage())
                         return
-                    if win.btn_refresh.isEnabled() and win.tab_global._model.rowCount() > 0:
-                        nb_glob = win.tab_global._model.rowCount()
-                        nb_sup = win.tab_suppliers._model.rowCount()
-                        nb_al = win.tab_alerts._model.rowCount()
+                    if win.btn_refresh.isEnabled() and win.tab_global.get_row_count() > 0:
+                        if win.tabs.currentIndex() != MainWindow.TAB_GLOBAL_IDX:
+                            _fail(f"L'onglet d'accueil devrait être Synthèse Globale (0), reçu {win.tabs.currentIndex()}")
+                            return
+                        nb_glob = win.tab_global.get_row_count()
+                        nb_sup = win.tab_suppliers.get_row_count()
+                        nb_al = win.tab_alerts.get_row_count()
                         if nb_glob <= 0 or nb_sup <= 0:
                             _fail(f"Données vides: glob={nb_glob}, sup={nb_sup}")
                             return
@@ -69,28 +71,37 @@ def _run_selftest() -> int:
                                 _fail(f"Score hors [0,100]: {s}")
                                 return
                         print(f"[SELFTEST] Chargé: global={nb_glob}, alerts={nb_al}, suppliers={nb_sup}", flush=True)
-                        # Sélectionner le premier produit multi-fournisseurs
-                        first_code = win.tab_global._model.index(0, 0).data(256)  # UserRole
-                        win._open_product_in_tab1(first_code)
+                        first_code = win.tab_global.get_first_product_code()
+                        if not first_code:
+                            _fail("Aucun code produit dans Synthèse Globale")
+                            return
+                        win.open_product_detail(first_code)
                         state["target_code"] = first_code
                         state["stage"] = 1
 
                 elif state["stage"] == 1:
-                    info = win.tab_product._current_info
+                    info = win.tab_product.get_current_product_info()
                     if info and info["CODE_PRODUIT"] == state["target_code"]:
                         t_chart = time.time()
                         win.tab_product.price_chart.render_now()
                         dt_chart = time.time() - t_chart
-                        sim_rows = win.tab_product.tbl_sim.rowCount()
+                        sim_rows = win.tab_product.get_simulator_row_count()
                         if sim_rows <= 0:
                             _fail("Simulateur vide")
                             return
-                        print(f"[SELFTEST] Fiche produit OK: {info['DESIGNATION']} | chart={dt_chart:.3f}s | sim={sim_rows}", flush=True)
-                        win.tab_product._on_add_from_simulator()
+                        print(
+                            f"[SELFTEST] Fiche produit OK: {info['DESIGNATION']} | chart={dt_chart:.3f}s | sim={sim_rows}",
+                            flush=True,
+                        )
+                        win.tab_product.add_from_simulator()
                         state["stage"] = 2
 
                 elif state["stage"] == 2:
-                    if win.tab_order.tbl_lines.rowCount() >= 1:
+                    if win.tab_order.get_active_count() >= 1:
+                        tab5_title = win.tabs.tabText(MainWindow.TAB_ORDER_IDX)
+                        if "(1)" not in tab5_title:
+                            _fail(f"Badge compteur Liste d'Achat absent: {tab5_title}")
+                            return
                         lines = win.tab_order.get_export_lines()
                         if not lines:
                             _fail("Liste d'achat vide après ajout")
@@ -102,7 +113,7 @@ def _run_selftest() -> int:
                             _fail(f"Feuilles Excel inattendues: {wb.sheetnames}")
                             return
                         wb.close()
-                        print(f"[SELFTEST] Liste d'achat & Excel OK ({len(wb.sheetnames)} feuilles)", flush=True)
+                        print(f"[SELFTEST] Liste d'achat ({tab5_title}) & Excel OK ({len(wb.sheetnames)} feuilles)", flush=True)
                         state["rc"] = 0
                         win.close()
                         app.quit()

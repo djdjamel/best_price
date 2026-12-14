@@ -1,6 +1,7 @@
 """
 Onglet 5 — Liste d'achat (préparation de bons de commande par fournisseur).
-Persiste automatiquement dans AppData/BestPrice/order_list.json.
+Persiste automatiquement dans AppData/BestPrice/order_list.json et émet `count_changed(int)`
+pour afficher en direct le compteur sur l'onglet `5. Liste d'Achat (N)`.
 """
 from __future__ import annotations
 
@@ -29,8 +30,17 @@ from analytics.order_calc import estimate_line_price, suggest_order_quantity
 from database.queries import get_purchase_rows
 from paths import app_data_dir
 import settings
-from ui.theme import ACCENT, KpiCard, NumericTableItem, SUCCESS, TEXT_DIM, WARNING, fmt_money, fmt_qty
-from workers.query_worker import QueryWorker
+from ui.theme import (
+    ACCENT,
+    KpiCard,
+    NumericTableItem,
+    SUCCESS,
+    TEXT_DIM,
+    fmt_amount,
+    fmt_price,
+    fmt_qty,
+)
+from workers.query_worker import WorkerRunner
 
 
 def _order_file() -> Path:
@@ -41,14 +51,14 @@ class TabOrder(QWidget):
     """Liste d'achat interactive regroupée par fournisseur pour export bon de commande."""
 
     export_requested = pyqtSignal()
+    count_changed = pyqtSignal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._lines: list[dict[str, Any]] = []
         self._history_by_code: dict[str, list[dict[str, Any]]] = {}
         self._exclude_suspects: bool = True
-        self._worker: QueryWorker | None = None
-        self._retired_workers: list[QueryWorker] = []
+        self._workers = WorkerRunner(self)
         self._build_ui()
         self._load_persisted()
 
@@ -81,7 +91,7 @@ class TabOrder(QWidget):
 
         bar.addStretch()
 
-        btn_exp = QPushButton("Exporter (.xlsx)")
+        btn_exp = QPushButton("Exporter bons de commande (.xlsx)")
         btn_exp.setObjectName("primary")
         btn_exp.clicked.connect(self.export_requested.emit)
         bar.addWidget(btn_exp)
@@ -100,8 +110,16 @@ class TabOrder(QWidget):
         self.v_split = QSplitter(Qt.Orientation.Vertical)
 
         cols_l = [
-            "Code", "Désignation", "Fournisseur", "Qté à cmd.",
-            "PU estimé", "Source prix", "Total ligne", "Stock", "Vente/j", "Couv. (j)",
+            "Code",
+            "Désignation",
+            "Fournisseur choisi",
+            "Qté à cmd.",
+            "PU net estimé (DA)",
+            "Condition / Source prix",
+            "Total ligne (DA)",
+            "Stock",
+            "Vente/j",
+            "Couv. (j)",
         ]
         self.tbl_lines = QTableWidget(0, len(cols_l))
         self.tbl_lines.setHorizontalHeaderLabels(cols_l)
@@ -111,7 +129,7 @@ class TabOrder(QWidget):
         self.tbl_lines.verticalHeader().setVisible(False)
         hl = self.tbl_lines.horizontalHeader()
         hl.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        for idx, w in enumerate((80, 250, 195, 86, 95, 165, 105, 65, 70, 68)):
+        for idx, w in enumerate((80, 260, 195, 88, 112, 175, 112, 65, 70, 68)):
             self.tbl_lines.setColumnWidth(idx, w)
         self.v_split.addWidget(self.tbl_lines)
 
@@ -122,7 +140,13 @@ class TabOrder(QWidget):
         lbl_rec.setStyleSheet("font-weight: 700;")
         rb.addWidget(lbl_rec)
 
-        cols_r = ["Fournisseur", "Nb articles", "Total pièces", "Montant estimé (DA)", "Économie vs dernier prix (DA)"]
+        cols_r = [
+            "Fournisseur",
+            "Nb articles",
+            "Total pièces",
+            "Montant estimé (DA)",
+            "Économie vs dernier prix (DA)",
+        ]
         self.tbl_recap = QTableWidget(0, len(cols_r))
         self.tbl_recap.setHorizontalHeaderLabels(cols_r)
         self.tbl_recap.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -130,13 +154,24 @@ class TabOrder(QWidget):
         self.tbl_recap.verticalHeader().setVisible(False)
         hr = self.tbl_recap.horizontalHeader()
         hr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        for idx, w in enumerate((240, 95, 105, 150, 185)):
+        for idx, w in enumerate((245, 95, 105, 155, 195)):
             self.tbl_recap.setColumnWidth(idx, w)
         rb.addWidget(self.tbl_recap)
         self.v_split.addWidget(rec_box)
 
         self.v_split.setSizes([380, 200])
         layout.addWidget(self.v_split, 1)
+
+    # ── API publique ──
+
+    def get_line_count(self) -> int:
+        return len(self._lines)
+
+    def get_active_count(self) -> int:
+        return sum(1 for ln in self._lines if ln.get("QTE_CMD", 0) > 0)
+
+    def get_couverture_cible(self) -> int:
+        return self.spn_couv.value()
 
     def sync_couverture_from_settings(self) -> None:
         self.spn_couv.blockSignals(True)
@@ -155,8 +190,6 @@ class TabOrder(QWidget):
     def get_export_lines(self) -> list[dict[str, Any]]:
         return [ln for ln in self._lines if ln["QTE_CMD"] > 0]
 
-    # ── Ajout asynchrone de produits ──
-
     def add_products(
         self,
         items: list[dict[str, Any]],
@@ -172,27 +205,22 @@ class TabOrder(QWidget):
         if not codes:
             return
 
-        if self._worker is not None and self._worker.isRunning():
-            w = self._worker
-            w.requestInterruption()
-            try:
-                w.finished.disconnect()
-                w.error.disconnect()
-            except Exception:
-                pass
-            self._retired_workers.append(w)
-            w.finished.connect(lambda: self._retired_workers.remove(w) if w in self._retired_workers else None)
+        self._workers.start(
+            "order_hist",
+            get_purchase_rows,
+            codes,
+            d_deb,
+            d_fin,
+            include_cf,
+            False,
+            on_done=lambda hist: self._on_history_ready(items, hist, override_tiers, override_qty),
+            on_error=lambda msg: QMessageBox.warning(self, "Liste d'achat", f"Erreur chargement tarifs : {msg}"),
+        )
 
-        self._worker = QueryWorker(
-            get_purchase_rows, codes, d_deb, d_fin, include_cf, False, parent=self
-        )
-        self._worker.finished.connect(
-            lambda hist: self._on_history_ready(items, hist, override_tiers, override_qty)
-        )
-        self._worker.error.connect(
-            lambda msg: QMessageBox.warning(self, "Liste d'achat", f"Erreur chargement tarifs : {msg}")
-        )
-        self._worker.start()
+    def cleanup(self) -> None:
+        self._workers.shutdown()
+
+    # ── Logique interne ──
 
     def _on_history_ready(
         self,
@@ -201,9 +229,6 @@ class TabOrder(QWidget):
         override_tiers: str,
         override_qty: int,
     ) -> None:
-        for h in hist_rows:
-            self._history_by_code.setdefault(h["CODE_PRODUIT"], []).append(h)
-        # Reconstruire proprement par code pour éviter les doublons
         grouped: dict[str, list[dict[str, Any]]] = {}
         for h in hist_rows:
             grouped.setdefault(h["CODE_PRODUIT"], []).append(h)
@@ -336,11 +361,14 @@ class TabOrder(QWidget):
 
     def _refresh_row_numbers(self, r: int) -> None:
         ln = self._lines[r]
-        self.tbl_lines.item(r, 4).setText(fmt_money(ln["PU_ESTIME"]))
+        self.tbl_lines.item(r, 4).setText(fmt_price(ln["PU_ESTIME"]))
         self.tbl_lines.item(r, 5).setText(ln["SOURCE_PRIX"])
-        self.tbl_lines.item(r, 6).setText(fmt_money(ln["TOTAL_LIGNE"]))
+        it_tot = self.tbl_lines.item(r, 6)
+        it_tot.setText(fmt_amount(ln["TOTAL_LIGNE"]))
+        it_tot.setToolTip(f"Exact : {fmt_price(ln['TOTAL_LIGNE'], with_unit=True)}")
 
     def _render_all(self) -> None:
+        align_r = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         self.tbl_lines.setRowCount(len(self._lines))
         for r, ln in enumerate(self._lines):
             self.tbl_lines.setItem(r, 0, NumericTableItem(ln["CODE_PRODUIT"], ln["CODE_PRODUIT"]))
@@ -364,13 +392,19 @@ class TabOrder(QWidget):
             spn.valueChanged.connect(lambda val, row=r: self._on_line_qty_changed(row, val))
             self.tbl_lines.setCellWidget(r, 3, spn)
 
-            self.tbl_lines.setItem(r, 4, NumericTableItem(fmt_money(ln["PU_ESTIME"]), ln["PU_ESTIME"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+            self.tbl_lines.setItem(r, 4, NumericTableItem(fmt_price(ln["PU_ESTIME"]), ln["PU_ESTIME"], align_r))
             self.tbl_lines.setItem(r, 5, NumericTableItem(ln["SOURCE_PRIX"], ln["SOURCE_PRIX"]))
-            self.tbl_lines.setItem(r, 6, NumericTableItem(fmt_money(ln["TOTAL_LIGNE"]), ln["TOTAL_LIGNE"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
-            self.tbl_lines.setItem(r, 7, NumericTableItem(fmt_qty(ln["STOCK_ACTUEL"]), ln["STOCK_ACTUEL"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
-            self.tbl_lines.setItem(r, 8, NumericTableItem(f"{ln['VENTE_JOUR']:.2f}", ln["VENTE_JOUR"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+            it_tot = NumericTableItem(fmt_amount(ln["TOTAL_LIGNE"]), ln["TOTAL_LIGNE"], align_r)
+            it_tot.setToolTip(f"Exact : {fmt_price(ln['TOTAL_LIGNE'], with_unit=True)}")
+            self.tbl_lines.setItem(r, 6, it_tot)
+            self.tbl_lines.setItem(r, 7, NumericTableItem(fmt_qty(ln["STOCK_ACTUEL"]), ln["STOCK_ACTUEL"], align_r))
+            vj_str = f"{ln['VENTE_JOUR']:.2f}".replace(".", ",")
+            self.tbl_lines.setItem(r, 8, NumericTableItem(vj_str, ln["VENTE_JOUR"], align_r))
             cov = ln.get("COUVERTURE_J")
-            self.tbl_lines.setItem(r, 9, NumericTableItem(f"{cov:.0f}" if cov is not None else "—", cov if cov is not None else 9e9, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+            self.tbl_lines.setItem(
+                r, 9,
+                NumericTableItem(f"{cov:.0f}" if cov is not None else "—", cov if cov is not None else 9e9, align_r),
+            )
 
         self._render_recap_and_kpis()
 
@@ -388,20 +422,35 @@ class TabOrder(QWidget):
             g["mt"] += ln["TOTAL_LIGNE"]
             g["eco"] += ln["ECONOMIE_EST"]
 
-        self.kpi_items.set_data(str(len(actives)), f"{len(groups)} fournisseur(s)", ACCENT)
-        self.kpi_total.set_data(fmt_money(tot_cmd), f"{sum(ln['QTE_CMD'] for ln in actives)} pièces", ACCENT)
-        self.kpi_eco.set_data(fmt_money(tot_eco), "économie estimée vs dernier prix", SUCCESS if tot_eco > 0 else TEXT_DIM)
+        self.kpi_items.set_data(fmt_qty(len(actives)), f"{len(groups)} fournisseur(s)", ACCENT)
+        self.kpi_total.set_data(
+            fmt_amount(tot_cmd, with_unit=True),
+            f"{fmt_qty(sum(ln['QTE_CMD'] for ln in actives))} pièces",
+            ACCENT,
+            tooltip=f"Exact : {fmt_price(tot_cmd, with_unit=True)}",
+        )
+        self.kpi_eco.set_data(
+            fmt_amount(tot_eco, with_unit=True),
+            "économie estimée vs dernier prix",
+            SUCCESS if tot_eco > 0 else TEXT_DIM,
+            tooltip=f"Exact : {fmt_price(tot_eco, with_unit=True)}",
+        )
 
+        align_r = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         ordered = sorted(groups.items(), key=lambda kv: kv[1]["mt"], reverse=True)
         self.tbl_recap.setRowCount(len(ordered))
         for r, (nom, g) in enumerate(ordered):
             self.tbl_recap.setItem(r, 0, NumericTableItem(nom, nom.lower()))
-            self.tbl_recap.setItem(r, 1, NumericTableItem(str(g["nb"]), g["nb"], Qt.AlignmentFlag.AlignCenter))
-            self.tbl_recap.setItem(r, 2, NumericTableItem(str(g["qte"]), g["qte"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
-            self.tbl_recap.setItem(r, 3, NumericTableItem(fmt_money(g["mt"]), g["mt"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
-            self.tbl_recap.setItem(r, 4, NumericTableItem(fmt_money(g["eco"]), g["eco"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+            self.tbl_recap.setItem(r, 1, NumericTableItem(fmt_qty(g["nb"]), g["nb"], Qt.AlignmentFlag.AlignCenter))
+            self.tbl_recap.setItem(r, 2, NumericTableItem(fmt_qty(g["qte"]), g["qte"], align_r))
+            it_mt = NumericTableItem(fmt_amount(g["mt"]), g["mt"], align_r)
+            it_mt.setToolTip(f"Exact : {fmt_price(g['mt'], with_unit=True)}")
+            self.tbl_recap.setItem(r, 3, it_mt)
+            it_ec = NumericTableItem(fmt_amount(g["eco"]), g["eco"], align_r)
+            it_ec.setToolTip(f"Exact : {fmt_price(g['eco'], with_unit=True)}")
+            self.tbl_recap.setItem(r, 4, it_ec)
 
-    # ── Persistance JSON AppData ──
+        self.count_changed.emit(len(actives))
 
     def _save_persisted(self) -> None:
         try:
@@ -417,11 +466,7 @@ class TabOrder(QWidget):
                 if isinstance(data, list):
                     self._lines = data
                     self._render_all()
+                    return
         except Exception:
             self._lines = []
-
-    def cleanup(self) -> None:
-        for w in [self._worker, *self._retired_workers]:
-            if w is not None and w.isRunning():
-                w.requestInterruption()
-                w.wait(1500)
+        self.count_changed.emit(0)

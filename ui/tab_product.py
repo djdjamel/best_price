@@ -1,15 +1,15 @@
 """
-Onglet 1 — Recherche & Fiche Comparative Produit (avec graphique d'évolution et simulateur de quantité).
+Onglet 2 — Recherche & Fiche Comparative Produit.
+Inclut : catalogue filtrable à gauche, 4 cartes KPI, comparatif fournisseurs avec score explicite,
+historique des achats, graphique d'évolution (avec ligne PPA et marqueurs UG) et simulateur de quantité.
 """
 from __future__ import annotations
 
 from datetime import date
 from typing import Any
 
-from PyQt6.QtCore import QAbstractTableModel, QModelIndex, QTimer, Qt, pyqtSignal
-from PyQt6.QtGui import QColor
+from PyQt6.QtCore import QTimer, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
-    QAbstractItemView,
     QCheckBox,
     QFrame,
     QHBoxLayout,
@@ -18,107 +18,335 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QSizePolicy,
-    QSpinBox,
     QSplitter,
     QTabWidget,
     QTableView,
-    QTableWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from analytics.scoring import compute_product_supplier_scores
-from analytics.simulator import simulate_quantity
 from database.queries import get_product_history, get_product_info, get_product_suppliers
 import settings
 from ui.theme import (
     ACCENT,
     DANGER,
     KpiCard,
-    NumericTableItem,
     SUCCESS,
     TEXT_DIM,
     TEXT_MAIN,
     WARNING,
     fmt_date,
-    fmt_money,
+    fmt_marge_ppa,
     fmt_palier,
+    fmt_palier_tooltip,
+    fmt_pct,
+    fmt_price,
     fmt_qty,
 )
 from ui.widgets.price_chart import PriceChartWidget
-from workers.query_worker import QueryWorker
+from ui.widgets.simulator_panel import SimulatorPanel
+from ui.widgets.table_helpers import (
+    ALIGN_CENTER,
+    ALIGN_LEFT,
+    ALIGN_RIGHT,
+    ColumnChooser,
+    ColumnSpec,
+    SpecTableModel,
+    setup_spec_table,
+)
+from workers.query_worker import WorkerRunner
 
-_CAT_COLUMNS = ("Désignation", "Fourn.", "Meill. PMP")
+_CAT_COLUMNS: list[ColumnSpec] = [
+    ColumnSpec(
+        "Désignation", 205,
+        display=lambda p: p["DESIGNATION"],
+        sort_key=lambda p: p["DESIGNATION"].lower(),
+        tooltip=lambda p: f"{p['DESIGNATION']}\nCode : {p['CODE_PRODUIT']} | CB : {p['CODE_BARRE'] or '—'}",
+        locked=True,
+    ),
+    ColumnSpec(
+        "Fourn.", 50,
+        display=lambda p: str(p["NB_FOURNISSEURS"]),
+        sort_key=lambda p: p["NB_FOURNISSEURS"],
+        align=ALIGN_CENTER,
+    ),
+    ColumnSpec(
+        "Meill. (DA)", 82,
+        display=lambda p: fmt_price(p["BEST_PMP"]),
+        sort_key=lambda p: p["BEST_PMP"],
+        align=ALIGN_RIGHT,
+    ),
+]
 
 
-class CatalogTableModel(QAbstractTableModel):
-    """Modèle virtuel léger pour le catalogue produits à gauche."""
+def _sup_ecart_str(s: dict[str, Any]) -> str:
+    if s["RANG"] == 1:
+        return "N°1"
+    return f"{fmt_price(s['ECART_VS_BEST_DA'], signed=True)} ({fmt_pct(s['ECART_VS_BEST_PCT'], 1, signed=True)})"
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._rows: list[dict[str, Any]] = []
 
-    def set_rows(self, rows: list[dict[str, Any]]) -> None:
-        self.beginResetModel()
-        self._rows = list(rows)
-        self.endResetModel()
+def _sup_ecart_fg(s: dict[str, Any]) -> str | None:
+    if s["RANG"] == 1:
+        return SUCCESS
+    fort = float(settings.get("thresholds/surcout_fort_pct", 5.0))
+    min_s = float(settings.get("thresholds/surcout_min_pct", 1.0))
+    if s["ECART_VS_BEST_PCT"] >= fort:
+        return DANGER
+    if s["ECART_VS_BEST_PCT"] > min_s:
+        return WARNING
+    return None
 
-    def row_of_code(self, code_produit: str) -> int:
-        for idx, r in enumerate(self._rows):
-            if r["CODE_PRODUIT"] == code_produit:
-                return idx
-        return -1
 
-    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
-        return 0 if parent.isValid() else len(self._rows)
+def _sup_per_fg(s: dict[str, Any]) -> str | None:
+    per = s.get("PEREMPTION_MOY_MOIS")
+    seuil = float(settings.get("thresholds/peremption_alerte_mois", 6.0))
+    return DANGER if (per is not None and per < seuil) else None
 
-    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
-        return 0 if parent.isValid() else len(_CAT_COLUMNS)
 
-    def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
-        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
-            return _CAT_COLUMNS[section]
-        return None
+def _format_score_subs(subs: dict[str, float | None] | None) -> str:
+    if not subs:
+        return ""
+    labels = (
+        ("Prix", "S_PRIX"),
+        ("Péremption", "S_PER"),
+        ("Bonus UG", "S_UG"),
+        ("Régularité", "S_REG"),
+        ("Régularité prix", "S_STAB"),
+    )
+    return " · ".join(
+        f"{lbl} : {subs[k]:.0f}/100" if subs.get(k) is not None else f"{lbl} : n/d"
+        for lbl, k in labels
+    )
 
-    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
-        if not index.isValid():
-            return None
-        p = self._rows[index.row()]
-        col = index.column()
 
-        if role == Qt.ItemDataRole.UserRole:
-            return p["CODE_PRODUIT"]
-        if role == Qt.ItemDataRole.ToolTipRole:
-            return f"{p['DESIGNATION']}\nCode : {p['CODE_PRODUIT']} | CB : {p['CODE_BARRE'] or '-'}"
-        if role == Qt.ItemDataRole.TextAlignmentRole:
-            if col == 1:
-                return int(Qt.AlignmentFlag.AlignCenter)
-            if col == 2:
-                return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        if role != Qt.ItemDataRole.DisplayRole:
-            return None
+_SUP_COLUMNS: list[ColumnSpec] = [
+    # ── 10 colonnes visibles par défaut (~935 px => aucun scroll dans le panneau droit) ──
+    ColumnSpec(
+        "Rang", 46,
+        display=lambda s: str(s["RANG"]),
+        sort_key=lambda s: s["RANG"],
+        align=ALIGN_CENTER,
+        fg=lambda s: SUCCESS if s["RANG"] == 1 else None,
+    ),
+    ColumnSpec(
+        "Fournisseur", 170,
+        display=lambda s: s["NOM_TIERS"],
+        sort_key=lambda s: s["NOM_TIERS"].lower(),
+        fg=lambda s: SUCCESS if s["RANG"] == 1 else None,
+        locked=True,
+    ),
+    ColumnSpec(
+        "Score /100 ⓘ", 86,
+        display=lambda s: f"{s['SCORE']:.1f}".replace(".", ",") if s.get("SCORE") is not None else "—",
+        sort_key=lambda s: s.get("SCORE"),
+        align=ALIGN_CENTER,
+        tooltip=lambda s: _format_score_subs(s.get("SCORE_SUBS")),
+        header_tooltip="Score de performance sur ce produit (0 à 100). Cliquez une ligne pour voir la décomposition.",
+    ),
+    ColumnSpec(
+        "Prix moyen net (DA)", 114,
+        display=lambda s: fmt_price(s["PMP_EFFECTIF"]),
+        sort_key=lambda s: s["PMP_EFFECTIF"],
+        align=ALIGN_RIGHT,
+        fg=lambda s: SUCCESS if s["RANG"] == 1 else None,
+        header_tooltip="Prix unitaire moyen réellement payé (bonus UG et remise ligne inclus)",
+    ),
+    ColumnSpec(
+        "Écart vs N°1", 126,
+        display=_sup_ecart_str,
+        sort_key=lambda s: s["ECART_VS_BEST_DA"],
+        align=ALIGN_RIGHT,
+        fg=_sup_ecart_fg,
+    ),
+    ColumnSpec(
+        "Dernier prix (DA)", 100,
+        display=lambda s: fmt_price(s["LAST_PRIX"]),
+        sort_key=lambda s: s["LAST_PRIX"],
+        align=ALIGN_RIGHT,
+    ),
+    ColumnSpec(
+        "Date dernier", 88,
+        display=lambda s: fmt_date(s["LAST_DATE"]),
+        sort_key=lambda s: s["LAST_DATE"] or date.min,
+        align=ALIGN_CENTER,
+    ),
+    ColumnSpec(
+        "Meilleur min (DA)", 102,
+        display=lambda s: fmt_price(s["MIN_PRIX"]),
+        sort_key=lambda s: s["MIN_PRIX"],
+        align=ALIGN_RIGHT,
+    ),
+    ColumnSpec(
+        "Palier min", 96,
+        display=lambda s: fmt_palier(s["MIN_QTE"], s["MIN_UG"]),
+        sort_key=lambda s: s["MIN_QTE"],
+        align=ALIGN_CENTER,
+        tooltip=lambda s: f"Obtenu le {fmt_date(s['MIN_DATE'])} — {fmt_palier_tooltip(s['MIN_QTE'], s['MIN_UG'])}",
+    ),
+    ColumnSpec(
+        "Marge / PPA", 86,
+        display=lambda s: fmt_marge_ppa(s.get("GAIN_PPA_PCT"), s.get("LAST_PPA"))[0],
+        sort_key=lambda s: s.get("GAIN_PPA_PCT"),
+        align=ALIGN_RIGHT,
+        tooltip=lambda s: fmt_marge_ppa(s.get("GAIN_PPA_PCT"), s.get("LAST_PPA"))[1],
+    ),
+    # ── 5 colonnes secondaires via `Colonnes` ──
+    ColumnSpec(
+        "Prix facturé moy. (DA)", 118,
+        display=lambda s: fmt_price(s["PU_BRUT_MOY"]),
+        sort_key=lambda s: s["PU_BRUT_MOY"],
+        align=ALIGN_RIGHT,
+        default_visible=False,
+        header_tooltip="Prix unitaire facturé moyen hors bonus UG",
+    ),
+    ColumnSpec(
+        "% UG moy.", 78,
+        display=lambda s: fmt_pct(s["PCT_UG_MOY"], 1),
+        sort_key=lambda s: s["PCT_UG_MOY"],
+        align=ALIGN_RIGHT,
+        default_visible=False,
+    ),
+    ColumnSpec(
+        "Achats", 62,
+        display=lambda s: str(s["NB_ACHATS"]),
+        sort_key=lambda s: s["NB_ACHATS"],
+        align=ALIGN_CENTER,
+        default_visible=False,
+    ),
+    ColumnSpec(
+        "Volume reçu", 112,
+        display=lambda s: fmt_palier(s["QTE_TOTALE"], s["QTE_UG"]),
+        sort_key=lambda s: s["QTE_TOTALE"],
+        align=ALIGN_CENTER,
+        tooltip=lambda s: fmt_palier_tooltip(s["QTE_TOTALE"], s["QTE_UG"]),
+        default_visible=False,
+    ),
+    ColumnSpec(
+        "Péremp. moy.", 92,
+        display=lambda s: f"{s['PEREMPTION_MOY_MOIS']:.1f} m".replace(".", ",") if s.get("PEREMPTION_MOY_MOIS") is not None else "—",
+        sort_key=lambda s: s.get("PEREMPTION_MOY_MOIS"),
+        align=ALIGN_CENTER,
+        fg=_sup_per_fg,
+        default_visible=False,
+    ),
+]
 
-        if col == 0:
-            return p["DESIGNATION"]
-        if col == 1:
-            return str(p["NB_FOURNISSEURS"])
-        if col == 2:
-            return fmt_money(p["BEST_PMP"], "")
-        return None
 
-    def sort(self, column: int, order: Qt.SortOrder = Qt.SortOrder.AscendingOrder) -> None:
-        if not self._rows:
-            return
-        reverse = order == Qt.SortOrder.DescendingOrder
-        key_funcs = {
-            0: lambda p: p["DESIGNATION"].lower(),
-            1: lambda p: p["NB_FOURNISSEURS"],
-            2: lambda p: p["BEST_PMP"],
-        }
-        self.layoutAboutToBeChanged.emit()
-        self._rows.sort(key=key_funcs.get(column, key_funcs[0]), reverse=reverse)
-        self.layoutChanged.emit()
+def _hist_rist_tva(h: dict[str, Any]) -> str:
+    parts = []
+    if h.get("TAUX_RIST", 0.0) > 0:
+        parts.append(f"Rist {h['TAUX_RIST']:g}%")
+    if h.get("MAX_TAUX_TVA", 0.0) > 0:
+        parts.append(f"TVA {h['MAX_TAUX_TVA']:g}%")
+    return " / ".join(parts) if parts else "—"
+
+
+def _hist_per_fg(h: dict[str, Any]) -> str | None:
+    per = h.get("MOIS_PEREMPTION")
+    seuil = float(settings.get("thresholds/peremption_alerte_mois", 6.0))
+    return DANGER if (per is not None and per < seuil) else None
+
+
+_HIST_COLUMNS: list[ColumnSpec] = [
+    # ── 10 colonnes visibles par défaut (~980 px) ──
+    ColumnSpec(
+        "Date", 84,
+        display=lambda h: fmt_date(h["DATE_DOC"]),
+        sort_key=lambda h: h["DATE_DOC"] or date.min,
+        align=ALIGN_CENTER,
+        locked=True,
+    ),
+    ColumnSpec(
+        "N° Doc", 112,
+        display=lambda h: h["NUM_DOC"],
+        sort_key=lambda h: h["NUM_DOC"],
+    ),
+    ColumnSpec(
+        "Fournisseur", 160,
+        display=lambda h: h["NOM_TIERS"],
+        sort_key=lambda h: h["NOM_TIERS"].lower(),
+    ),
+    ColumnSpec(
+        "Qté (Payée + UG)", 108,
+        display=lambda h: fmt_palier(h["QTE_TOTALE"], h["QTE_UG"]),
+        sort_key=lambda h: h["QTE_TOTALE"],
+        align=ALIGN_CENTER,
+        fg=lambda h: SUCCESS if h["QTE_UG"] > 0 and not h.get("SUSPECT") else None,
+        tooltip=lambda h: fmt_palier_tooltip(h["QTE_TOTALE"], h["QTE_UG"]),
+    ),
+    ColumnSpec(
+        "% UG", 64,
+        display=lambda h: fmt_pct(h["PCT_UG"], 1) if h["QTE_UG"] > 0 else "—",
+        sort_key=lambda h: h["PCT_UG"],
+        align=ALIGN_RIGHT,
+        fg=lambda h: SUCCESS if h["QTE_UG"] > 0 and not h.get("SUSPECT") else None,
+    ),
+    ColumnSpec(
+        "Prix facturé (DA)", 98,
+        display=lambda h: fmt_price(h["PU_BRUT"]),
+        sort_key=lambda h: h["PU_BRUT"],
+        align=ALIGN_RIGHT,
+        header_tooltip="Prix unitaire facturé hors bonus UG",
+    ),
+    ColumnSpec(
+        "Prix net réel (DA)", 102,
+        display=lambda h: fmt_price(h["PRIX_EFFECTIF"]),
+        sort_key=lambda h: h["PRIX_EFFECTIF"],
+        align=ALIGN_RIGHT,
+        fg=lambda h: DANGER if h.get("SUSPECT") else None,
+        header_tooltip="Prix unitaire réellement payé (bonus UG et remise ligne inclus)",
+    ),
+    ColumnSpec(
+        "PPA (DA)", 82,
+        display=lambda h: fmt_price(h["PPA"]) if h["PPA"] > 0 else "—",
+        sort_key=lambda h: h["PPA"],
+        align=ALIGN_RIGHT,
+    ),
+    ColumnSpec(
+        "Péremption", 86,
+        display=lambda h: fmt_date(h["DATE_PEREMPTION"]),
+        sort_key=lambda h: h["DATE_PEREMPTION"] or date.max,
+        align=ALIGN_CENTER,
+        fg=_hist_per_fg,
+    ),
+    ColumnSpec(
+        "Statut", 125,
+        display=lambda h: h["MOTIF_SUSPECT"] if h.get("SUSPECT") else "Valide",
+        sort_key=lambda h: (0 if h.get("SUSPECT") else 1, h.get("MOTIF_SUSPECT", "")),
+        fg=lambda h: DANGER if h.get("SUSPECT") else TEXT_DIM,
+    ),
+    # ── 4 colonnes secondaires via `Colonnes` ──
+    ColumnSpec(
+        "Type", 48,
+        display=lambda h: h["TYPE_DOC"],
+        sort_key=lambda h: h["TYPE_DOC"],
+        align=ALIGN_CENTER,
+        default_visible=False,
+    ),
+    ColumnSpec(
+        "Qté totale reçue", 95,
+        display=lambda h: fmt_qty(h["QTE_TOTALE"]),
+        sort_key=lambda h: h["QTE_TOTALE"],
+        align=ALIGN_RIGHT,
+        default_visible=False,
+    ),
+    ColumnSpec(
+        "Durée péremp.", 92,
+        display=lambda h: f"{h['MOIS_PEREMPTION']:.1f} m".replace(".", ",") if h.get("MOIS_PEREMPTION") is not None else "—",
+        sort_key=lambda h: h.get("MOIS_PEREMPTION"),
+        align=ALIGN_CENTER,
+        fg=_hist_per_fg,
+        default_visible=False,
+    ),
+    ColumnSpec(
+        "Rist. / TVA", 94,
+        display=_hist_rist_tva,
+        sort_key=_hist_rist_tva,
+        align=ALIGN_CENTER,
+        default_visible=False,
+    ),
+]
 
 
 class TabProduct(QWidget):
@@ -139,11 +367,24 @@ class TabProduct(QWidget):
         self._current_info: dict[str, Any] | None = None
         self._current_suppliers: list[dict[str, Any]] = []
         self._current_history: list[dict[str, Any]] = []
-        self._current_sim: list[dict[str, Any]] = []
         self._selected_tiers: str | None = None
-        self._worker: QueryWorker | None = None
-        self._retired_workers: list[QueryWorker] = []
-        self._catalog_model = CatalogTableModel(self)
+
+        self._workers = WorkerRunner(self)
+        self._catalog_model = SpecTableModel(_CAT_COLUMNS, user_role_getter="CODE_PRODUIT", parent=self)
+        self._sup_model = SpecTableModel(
+            _SUP_COLUMNS,
+            user_role_getter="CODE_TIERS",
+            row_bg=lambda s: "#1f3a2e" if s.get("RANG") == 1 else None,
+            parent=self,
+        )
+        self._hist_model = SpecTableModel(
+            _HIST_COLUMNS,
+            row_bg=lambda h: "#3d2226" if h.get("SUSPECT") else None,
+            parent=self,
+        )
+        self._sup_chooser: ColumnChooser | None = None
+        self._hist_chooser: ColumnChooser | None = None
+
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(120)
@@ -154,227 +395,149 @@ class TabProduct(QWidget):
     def _build_ui(self) -> None:
         root = QHBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
-
         self.h_splitter = QSplitter(Qt.Orientation.Horizontal)
         root.addWidget(self.h_splitter)
 
-        # ── Panneau gauche : recherche produits ──
-        left = QFrame()
-        left.setObjectName("card")
-        left.setMinimumWidth(200)
-        left.setMaximumWidth(440)
+        # ── Panneau gauche : catalogue produits ──
+        left = QWidget()
         l_lay = QVBoxLayout(left)
-        l_lay.setContentsMargins(10, 10, 10, 10)
+        l_lay.setContentsMargins(0, 0, 4, 0)
         l_lay.setSpacing(6)
 
-        lbl_l = QLabel("Catalogue produits achetés")
-        lbl_l.setStyleSheet("font-weight: 700; font-size: 10.5pt; background: transparent;")
-        l_lay.addWidget(lbl_l)
-
         self.ed_search = QLineEdit()
-        self.ed_search.setPlaceholderText("Rechercher désignation, code, code-barres...")
+        self.ed_search.setPlaceholderText("Rechercher désignation, code ou CB...")
         self.ed_search.setClearButtonEnabled(True)
         self.ed_search.textChanged.connect(lambda: self._search_timer.start())
         l_lay.addWidget(self.ed_search)
 
         self.chk_only_multi_left = QCheckBox("Multi-fournisseurs uniquement (≥ 2)")
+        self.chk_only_multi_left.setChecked(False)
         self.chk_only_multi_left.toggled.connect(self._apply_product_filter)
         l_lay.addWidget(self.chk_only_multi_left)
 
-        self.lbl_count_left = QLabel("0 produit(s)")
-        self.lbl_count_left.setStyleSheet(f"color: {TEXT_DIM}; font-size: 8.5pt; background: transparent;")
+        self.lbl_count_left = QLabel("0 produit")
+        self.lbl_count_left.setStyleSheet(f"color: {TEXT_DIM}; font-size: 8.5pt;")
         l_lay.addWidget(self.lbl_count_left)
 
         self.tbl_catalog = QTableView()
-        self.tbl_catalog.setModel(self._catalog_model)
-        self.tbl_catalog.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.tbl_catalog.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.tbl_catalog.setAlternatingRowColors(True)
-        self.tbl_catalog.verticalHeader().setVisible(False)
-        self.tbl_catalog.verticalHeader().setDefaultSectionSize(24)
-        self.tbl_catalog.setWordWrap(False)
-        self.tbl_catalog.setSortingEnabled(True)
-        hdr_cat = self.tbl_catalog.horizontalHeader()
-        hdr_cat.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        hdr_cat.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        hdr_cat.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        self.tbl_catalog.setColumnWidth(1, 46)
-        self.tbl_catalog.setColumnWidth(2, 82)
+        setup_spec_table(self.tbl_catalog, self._catalog_model)
+        self.tbl_catalog.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.tbl_catalog.selectionModel().selectionChanged.connect(self._on_catalog_selected)
-        l_lay.addWidget(self.tbl_catalog)
-
+        l_lay.addWidget(self.tbl_catalog, 1)
         self.h_splitter.addWidget(left)
 
-        # ── Panneau droit : fiche comparative ──
+        # ── Panneau droit : fiche produit ──
         right = QWidget()
         r_lay = QVBoxLayout(right)
-        r_lay.setContentsMargins(8, 0, 0, 0)
+        r_lay.setContentsMargins(4, 0, 0, 0)
         r_lay.setSpacing(8)
 
-        # En-tête produit
         hdr_frame = QFrame()
         hdr_frame.setObjectName("card")
         hf_lay = QHBoxLayout(hdr_frame)
         hf_lay.setContentsMargins(12, 8, 12, 8)
-        self.lbl_prod_title = QLabel("Sélectionnez un produit à gauche")
-        self.lbl_prod_title.setStyleSheet("font-size: 11.5pt; font-weight: 700; background: transparent;")
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        self.lbl_prod_title = QLabel("Sélectionnez un produit")
+        self.lbl_prod_title.setStyleSheet("font-size: 12pt; font-weight: 700; background: transparent;")
         self.lbl_prod_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.lbl_prod_title.setMinimumWidth(120)
         self.lbl_prod_meta = QLabel("")
-        self.lbl_prod_meta.setStyleSheet(f"color: {TEXT_DIM}; background: transparent;")
+        self.lbl_prod_meta.setStyleSheet(f"color: {TEXT_DIM}; font-size: 8.5pt; background: transparent;")
+        self.lbl_prod_meta.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.lbl_prod_meta.setMinimumWidth(120)
+        title_box.addWidget(self.lbl_prod_title)
+        title_box.addWidget(self.lbl_prod_meta)
+        hf_lay.addLayout(title_box, 1)
+
         self.btn_add_prod_order = QPushButton("+ Liste d'achat")
-        self.btn_add_prod_order.setToolTip("Ajoute ce produit au meilleur fournisseur dans la liste d'achat")
-        self.btn_add_prod_order.clicked.connect(self._on_add_default_order)
-        hf_lay.addWidget(self.lbl_prod_title, 1)
-        hf_lay.addWidget(self.lbl_prod_meta)
+        self.btn_add_prod_order.setToolTip("Ajoute ce produit chez le meilleur fournisseur (Ctrl+L)")
+        self.btn_add_prod_order.clicked.connect(self.add_default_to_order)
         hf_lay.addWidget(self.btn_add_prod_order)
         r_lay.addWidget(hdr_frame)
 
-        # 4 Cartes KPI
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(8)
-        self.kpi_best = KpiCard("Meilleur Fournisseur (PMP)")
-        self.kpi_min = KpiCard("Record Prix Min (Palier)")
+        self.kpi_best = KpiCard("Meilleur Fournisseur (prix moy. net)")
+        self.kpi_min = KpiCard("Record Prix Min (Payée + UG)")
         self.kpi_last = KpiCard("Dernier Achat")
         self.kpi_stock = KpiCard("Stock Actuel & Dernier PPA")
-        kpi_row.addWidget(self.kpi_best)
-        kpi_row.addWidget(self.kpi_min)
-        kpi_row.addWidget(self.kpi_last)
-        kpi_row.addWidget(self.kpi_stock)
+        for k in (self.kpi_best, self.kpi_min, self.kpi_last, self.kpi_stock):
+            kpi_row.addWidget(k)
         r_lay.addLayout(kpi_row)
 
-        # Split vertical entre Comparatif fournisseurs et Sous-onglets bas
         self.v_splitter = QSplitter(Qt.Orientation.Vertical)
         r_lay.addWidget(self.v_splitter, 1)
 
-        # Bloc haut : Comparatif fournisseurs
+        # Bloc haut : Comparatif fournisseurs + bandeau score explicite
         sup_box = QWidget()
         sb_lay = QVBoxLayout(sup_box)
         sb_lay.setContentsMargins(0, 0, 0, 0)
         sb_lay.setSpacing(4)
+
         sup_hdr = QHBoxLayout()
-        lbl_sup = QLabel("Comparatif des fournisseurs (clic = filtrer l'historique)")
+        lbl_sup = QLabel("Comparatif des fournisseurs (clic = filtrer l'historique & voir détail score)")
         lbl_sup.setStyleSheet("font-weight: 700;")
         lbl_sup.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         lbl_sup.setMinimumWidth(120)
-        self.btn_all_tiers = QPushButton("Afficher tous les fournisseurs")
+        sup_hdr.addWidget(lbl_sup, 1)
+
+        self.btn_all_tiers = QPushButton("Tous les fournisseurs")
         self.btn_all_tiers.setVisible(False)
         self.btn_all_tiers.clicked.connect(self._clear_tiers_filter)
-        sup_hdr.addWidget(lbl_sup)
-        sup_hdr.addStretch()
         sup_hdr.addWidget(self.btn_all_tiers)
+
+        self.btn_sup_cols = QPushButton("Colonnes")
+        sup_hdr.addWidget(self.btn_sup_cols)
         sb_lay.addLayout(sup_hdr)
 
-        cols_sup = [
-            "Rang", "Fournisseur", "Score", "PMP Effectif", "Meilleur Min",
-            "Palier Min (Qté / UG)", "Dernier Prix", "Date Dernier",
-            "PU Brut Moy.", "% UG Moy.", "% Gain/PPA", "Achats",
-            "Volume (dont UG)", "Péremp. moy.", "Écart vs N°1",
-        ]
-        self.tbl_suppliers = QTableWidget(0, len(cols_sup))
-        self.tbl_suppliers.setHorizontalHeaderLabels(cols_sup)
-        self.tbl_suppliers.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.tbl_suppliers.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.tbl_suppliers.setAlternatingRowColors(True)
-        self.tbl_suppliers.verticalHeader().setVisible(False)
-        self.tbl_suppliers.setSortingEnabled(True)
-        hs = self.tbl_suppliers.horizontalHeader()
-        hs.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        hs.setStretchLastSection(False)
-        for c_idx, w in enumerate((48, 190, 64, 96, 92, 130, 92, 88, 92, 74, 82, 58, 120, 88, 120)):
-            self.tbl_suppliers.setColumnWidth(c_idx, w)
-        self.tbl_suppliers.itemSelectionChanged.connect(self._on_supplier_selected)
-        sb_lay.addWidget(self.tbl_suppliers)
+        self.tbl_suppliers = QTableView()
+        setup_spec_table(self.tbl_suppliers, self._sup_model)
+        self._sup_chooser = ColumnChooser(self.btn_sup_cols, self.tbl_suppliers, _SUP_COLUMNS, "ui/tab_prod_sup_v3")
+        self.tbl_suppliers.selectionModel().selectionChanged.connect(self._on_supplier_selected)
+        sb_lay.addWidget(self.tbl_suppliers, 1)
+
+        self.lbl_score_detail = QLabel("")
+        self.lbl_score_detail.setStyleSheet(f"color: {TEXT_DIM}; font-size: 8.5pt; padding: 2px 4px;")
+        self.lbl_score_detail.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        sb_lay.addWidget(self.lbl_score_detail)
         self.v_splitter.addWidget(sup_box)
 
-        # Bloc bas : 3 sous-onglets (Historique · Évolution des prix · Simulateur quantité)
+        # Bloc bas : 3 sous-onglets
         self.sub_tabs = QTabWidget()
 
-        # Sous-onglet 1 : Historique
         hist_box = QWidget()
         hb_lay = QVBoxLayout(hist_box)
         hb_lay.setContentsMargins(6, 6, 6, 6)
         hb_lay.setSpacing(4)
+        hist_hdr = QHBoxLayout()
         self.lbl_hist = QLabel("Historique détaillé des achats (par bon/facture)")
         self.lbl_hist.setStyleSheet("font-weight: 700;")
-        hb_lay.addWidget(self.lbl_hist)
+        self.lbl_hist.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        hist_hdr.addWidget(self.lbl_hist, 1)
+        self.btn_hist_cols = QPushButton("Colonnes")
+        hist_hdr.addWidget(self.btn_hist_cols)
+        hb_lay.addLayout(hist_hdr)
 
-        cols_hist = [
-            "Date", "Type", "N° Doc", "Fournisseur",
-            "Qté Tot.", "Payée", "Bonus UG", "% UG",
-            "PU Brut", "Prix Effectif", "PPA",
-            "Péremption", "Durée (mois)", "Rist. / TVA", "Suspect",
-        ]
-        self.tbl_history = QTableWidget(0, len(cols_hist))
-        self.tbl_history.setHorizontalHeaderLabels(cols_hist)
-        self.tbl_history.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.tbl_history.setAlternatingRowColors(True)
-        self.tbl_history.verticalHeader().setVisible(False)
-        self.tbl_history.setSortingEnabled(True)
-        hh = self.tbl_history.horizontalHeader()
-        hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        hh.setStretchLastSection(False)
-        for c_idx, w in enumerate((84, 46, 118, 175, 68, 66, 72, 62, 86, 92, 86, 84, 84, 92, 150)):
-            self.tbl_history.setColumnWidth(c_idx, w)
-        hb_lay.addWidget(self.tbl_history)
+        self.tbl_history = QTableView()
+        setup_spec_table(self.tbl_history, self._hist_model)
+        self._hist_chooser = ColumnChooser(self.btn_hist_cols, self.tbl_history, _HIST_COLUMNS, "ui/tab_prod_hist_v3")
+        hb_lay.addWidget(self.tbl_history, 1)
         self.sub_tabs.addTab(hist_box, "Historique des achats")
 
-        # Sous-onglet 2 : Évolution des prix (rendu paresseux)
         self.price_chart = PriceChartWidget()
-        self.sub_tabs.addTab(self.price_chart, "Évolution des prix")
+        self.sub_tabs.addTab(self.price_chart, "Évolution des prix & PPA")
 
-        # Sous-onglet 3 : Simulateur de quantité
-        sim_box = QWidget()
-        sim_lay = QVBoxLayout(sim_box)
-        sim_lay.setContentsMargins(6, 6, 6, 6)
-        sim_lay.setSpacing(6)
-
-        sim_top = QHBoxLayout()
-        sim_top.addWidget(QLabel("Quantité souhaitée (unités reçues) :"))
-        self.spn_sim_qty = QSpinBox()
-        self.spn_sim_qty.setRange(1, 100000)
-        self.spn_sim_qty.setValue(10)
-        self.spn_sim_qty.valueChanged.connect(self._run_simulator)
-        sim_top.addWidget(self.spn_sim_qty)
-
-        self.btn_sim_add = QPushButton("+ Ajouter à la liste d'achat")
-        self.btn_sim_add.setObjectName("primary")
-        self.btn_sim_add.clicked.connect(self._on_add_from_simulator)
-        sim_top.addWidget(self.btn_sim_add)
-        sim_top.addStretch()
-        sim_lay.addLayout(sim_top)
-
-        lbl_hyp = QLabel(
-            "Estimation basée sur les paliers (Qté / UG) réellement obtenus dans l'historique — non contractuelle."
-        )
-        lbl_hyp.setStyleSheet(f"color: {WARNING}; font-size: 8.5pt;")
-        lbl_hyp.setWordWrap(True)
-        lbl_hyp.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        lbl_hyp.setMinimumWidth(120)
-        sim_lay.addWidget(lbl_hyp)
-
-        cols_sim = ["Rang", "Fournisseur", "Statut / Palier", "PU estimé", "Coût total", "Écart vs N°1", "Date palier"]
-        self.tbl_sim = QTableWidget(0, len(cols_sim))
-        self.tbl_sim.setHorizontalHeaderLabels(cols_sim)
-        self.tbl_sim.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.tbl_sim.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.tbl_sim.setAlternatingRowColors(True)
-        self.tbl_sim.verticalHeader().setVisible(False)
-        self.tbl_sim.setSortingEnabled(True)
-        hs_sim = self.tbl_sim.horizontalHeader()
-        hs_sim.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        hs_sim.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        for c_idx, w in enumerate((50, 190, 230, 96, 110, 130, 90)):
-            self.tbl_sim.setColumnWidth(c_idx, w)
-        sim_lay.addWidget(self.tbl_sim)
-        self.sub_tabs.addTab(sim_box, "Simulateur quantité")
+        self.simulator = SimulatorPanel()
+        self.simulator.add_requested.connect(self._on_simulator_add)
+        self.sub_tabs.addTab(self.simulator, "Simulateur quantité")
 
         self.v_splitter.addWidget(self.sub_tabs)
-        self.v_splitter.setSizes([240, 340])
+        self.v_splitter.setSizes([250, 330])
         self.h_splitter.addWidget(right)
-        self.h_splitter.setSizes([330, 940])
+        self.h_splitter.setSizes([335, 945])
 
-    # ── API appelée par MainWindow ──
+    # ── API publique appelée par MainWindow & Selftest ──
 
     def set_context(
         self,
@@ -396,20 +559,7 @@ class TabProduct(QWidget):
         elif self._filtered_products:
             self.tbl_catalog.selectRow(0)
         else:
-            self._current_code = None
-            self._current_info = None
-            self._current_suppliers = []
-            self._current_history = []
-            self.lbl_prod_title.setText("Aucun produit sur la période sélectionnée")
-            self.lbl_prod_meta.setText("")
-            self.kpi_best.set_data("—", "")
-            self.kpi_min.set_data("—", "")
-            self.kpi_last.set_data("—", "")
-            self.kpi_stock.set_data("—", "")
-            self._render_suppliers()
-            self._render_history()
-            self.price_chart.set_history([], "")
-            self._run_simulator()
+            self._clear_detail()
 
     def select_product(self, code_produit: str, fill_search: bool = False) -> None:
         self._current_code = code_produit
@@ -429,9 +579,26 @@ class TabProduct(QWidget):
         self._sync_catalog_selection(code_produit)
         self._load_product_detail(code_produit)
 
+    def get_current_product_info(self) -> dict[str, Any] | None:
+        return self._current_info
+
+    def get_simulator_row_count(self) -> int:
+        return self.simulator.get_row_count()
+
+    def add_default_to_order(self) -> None:
+        if not self._current_code:
+            return
+        code_tiers = self._current_suppliers[0]["CODE_TIERS"] if self._current_suppliers else ""
+        self.add_to_order_requested.emit(self._current_code, code_tiers, 0)
+
+    def add_from_simulator(self) -> None:
+        self.simulator.emit_add_to_order()
+
     def recompute_supplier_scores(self) -> None:
         if self._current_suppliers:
             self._render_suppliers()
+            self._render_history()
+            self.simulator.recompute()
 
     def focus_search(self) -> None:
         self.ed_search.setFocus()
@@ -443,9 +610,11 @@ class TabProduct(QWidget):
     def save_ui_state(self) -> None:
         settings.set_bytes("ui/tab_product_hsplit", self.h_splitter.saveState())
         settings.set_bytes("ui/tab_product_vsplit", self.v_splitter.saveState())
-        settings.set_bytes("ui/tab_product_sup_hdr_v2", self.tbl_suppliers.horizontalHeader().saveState())
-        settings.set_bytes("ui/tab_product_hist_hdr_v2", self.tbl_history.horizontalHeader().saveState())
         settings.set("ui/tab_product_only_multi", self.chk_only_multi_left.isChecked())
+        if self._sup_chooser is not None:
+            self._sup_chooser.save_state()
+        if self._hist_chooser is not None:
+            self._hist_chooser.save_state()
 
     def restore_ui_state(self) -> None:
         self.chk_only_multi_left.blockSignals(True)
@@ -454,31 +623,46 @@ class TabProduct(QWidget):
         for key, fn in (
             ("ui/tab_product_hsplit", self.h_splitter.restoreState),
             ("ui/tab_product_vsplit", self.v_splitter.restoreState),
-            ("ui/tab_product_sup_hdr_v2", self.tbl_suppliers.horizontalHeader().restoreState),
-            ("ui/tab_product_hist_hdr_v2", self.tbl_history.horizontalHeader().restoreState),
         ):
             data = settings.get_bytes(key)
             if data is not None:
                 fn(data)
+        if self._sup_chooser is not None:
+            self._sup_chooser.restore_state()
+        if self._hist_chooser is not None:
+            self._hist_chooser.restore_state()
 
-    # ── Catalogue gauche ──
+    def cleanup(self) -> None:
+        self._workers.shutdown()
+
+    # ── Logique interne ──
+
+    def _clear_detail(self) -> None:
+        self._current_code = None
+        self._current_info = None
+        self._current_suppliers = []
+        self._current_history = []
+        self.lbl_prod_title.setText("Aucun produit sur la période sélectionnée")
+        self.lbl_prod_meta.setText("")
+        for k in (self.kpi_best, self.kpi_min, self.kpi_last, self.kpi_stock):
+            k.set_data("—", "")
+        self._sup_model.set_rows([])
+        self._hist_model.set_rows([])
+        self.lbl_score_detail.setText("")
+        self.price_chart.set_history([], "", 0.0)
+        self.simulator.set_history([], self._exclude_suspects)
 
     def _apply_product_filter(self) -> None:
         q = self.ed_search.text().strip().lower()
         only_multi = self.chk_only_multi_left.isChecked()
 
-        filtered = []
-        for p in self._all_products:
-            if only_multi and p["NB_FOURNISSEURS"] < 2:
-                continue
-            if q:
-                hay = f"{p['DESIGNATION']} {p['CODE_PRODUIT']} {p['CODE_BARRE']}".lower()
-                if q not in hay:
-                    continue
-            filtered.append(p)
-
+        filtered = [
+            p for p in self._all_products
+            if (not only_multi or p["NB_FOURNISSEURS"] >= 2)
+            and (not q or q in f"{p['DESIGNATION']} {p['CODE_PRODUIT']} {p['CODE_BARRE']}".lower())
+        ]
         self._filtered_products = filtered
-        self.lbl_count_left.setText(f"{len(filtered)} produit(s) affiché(s)")
+        self.lbl_count_left.setText(f"{fmt_qty(len(filtered))} produit(s) affiché(s)")
 
         sel_model = self.tbl_catalog.selectionModel()
         sel_model.blockSignals(True)
@@ -491,10 +675,11 @@ class TabProduct(QWidget):
     def _sync_catalog_selection(self, code_produit: str) -> None:
         sel_model = self.tbl_catalog.selectionModel()
         sel_model.blockSignals(True)
-        row = self._catalog_model.row_of_code(code_produit)
-        if row >= 0:
-            self.tbl_catalog.selectRow(row)
-            self.tbl_catalog.scrollTo(self._catalog_model.index(row, 0))
+        for idx, r in enumerate(self._catalog_model.rows()):
+            if r["CODE_PRODUIT"] == code_produit:
+                self.tbl_catalog.selectRow(idx)
+                self.tbl_catalog.scrollTo(self._catalog_model.index(idx, 0))
+                break
         sel_model.blockSignals(False)
 
     def _on_catalog_selected(self) -> None:
@@ -508,24 +693,9 @@ class TabProduct(QWidget):
             self.btn_all_tiers.setVisible(False)
             self._load_product_detail(code)
 
-    # ── Chargement asynchrone fiche produit ──
-
-    def _retire_worker(self, w: QueryWorker | None) -> None:
-        if w is not None and w.isRunning():
-            w.requestInterruption()
-            try:
-                w.finished.disconnect()
-                w.error.disconnect()
-            except Exception:
-                pass
-            self._retired_workers.append(w)
-            w.finished.connect(lambda: self._retired_workers.remove(w) if w in self._retired_workers else None)
-
     def _load_product_detail(self, code_produit: str) -> None:
         if self._date_debut is None or self._date_fin is None:
             return
-
-        self._retire_worker(self._worker)
         self.lbl_prod_title.setText("Chargement en cours...")
         d1, d2, cf, ex_sus = self._date_debut, self._date_fin, self._include_cf, self._exclude_suspects
 
@@ -535,13 +705,12 @@ class TabProduct(QWidget):
             hist = get_product_history(code_produit, d1, d2, include_cf=cf)
             return info, sups, hist
 
-        self._worker = QueryWorker(_fetch, parent=self)
-        self._worker.finished.connect(self._on_detail_loaded)
-        self._worker.error.connect(self._on_detail_error)
-        self._worker.start()
-
-    def _on_detail_error(self, msg: str) -> None:
-        self.lbl_prod_title.setText(f"Erreur : {msg}")
+        self._workers.start(
+            "detail",
+            _fetch,
+            on_done=self._on_detail_loaded,
+            on_error=lambda msg: self.lbl_prod_title.setText(f"Erreur : {msg}"),
+        )
 
     def _on_detail_loaded(self, payload: tuple[Any, Any, Any]) -> None:
         info, sups, hist = payload
@@ -558,22 +727,19 @@ class TabProduct(QWidget):
             f"Code : {info['CODE_PRODUIT']}   |   Code-barres : {info['CODE_BARRE'] or '—'}"
         )
 
-        self.kpi_stock.set_data(
-            fmt_qty(info["STOCK_ACTUEL"]),
-            f"Dernier PPA : {fmt_money(info['LAST_PPA'])}",
-            ACCENT,
-        )
+        ppa_txt = fmt_price(info["LAST_PPA"], with_unit=True) if info["LAST_PPA"] > 0 else "Hors PPA"
+        self.kpi_stock.set_data(fmt_qty(info["STOCK_ACTUEL"]), f"Dernier PPA : {ppa_txt}", ACCENT)
 
         if sups:
             best = sups[0]
             self.kpi_best.set_data(
-                fmt_money(best["PMP_EFFECTIF"]),
-                f"{best['NOM_TIERS']} ({best['NB_ACHATS']} achat(s), {fmt_qty(best['QTE_TOTALE'])} u.)",
+                fmt_price(best["PMP_EFFECTIF"], with_unit=True),
+                f"{best['NOM_TIERS']} ({best['NB_ACHATS']} achat(s), {fmt_palier(best['QTE_TOTALE'], best['QTE_UG'])})",
                 SUCCESS,
             )
             rec = min(sups, key=lambda x: x["MIN_PRIX"])
             self.kpi_min.set_data(
-                fmt_money(rec["MIN_PRIX"]),
+                fmt_price(rec["MIN_PRIX"], with_unit=True),
                 f"{rec['NOM_TIERS']} — {fmt_palier(rec['MIN_QTE'], rec['MIN_UG'])} ({fmt_date(rec['MIN_DATE'])})",
                 TEXT_MAIN,
             )
@@ -587,15 +753,17 @@ class TabProduct(QWidget):
             last = last_list[0]
             best_pmp = sups[0]["PMP_EFFECTIF"] if sups else last["PRIX_EFFECTIF"]
             ecart_pct = ((last["PRIX_EFFECTIF"] - best_pmp) / best_pmp * 100.0) if best_pmp > 0 else 0.0
-            if ecart_pct > 1.0:
-                color = DANGER if ecart_pct >= 5.0 else WARNING
-                badge = f"+{ecart_pct:.1f}% vs meilleur PMP ({sups[0]['NOM_TIERS']})" if sups else ""
+            min_s = float(settings.get("thresholds/surcout_min_pct", 1.0))
+            fort = float(settings.get("thresholds/surcout_fort_pct", 5.0))
+            if ecart_pct > min_s:
+                color = DANGER if ecart_pct >= fort else WARNING
+                badge = f"{fmt_pct(ecart_pct, 1, signed=True)} vs meilleur prix moy. ({sups[0]['NOM_TIERS']})" if sups else ""
             else:
                 color = SUCCESS
-                badge = "Au meilleur niveau" if ecart_pct >= -0.5 else f"{ecart_pct:.1f}% (sous PMP N°1)"
+                badge = "Au meilleur niveau" if ecart_pct >= -0.5 else f"{fmt_pct(ecart_pct, 1)} (sous prix moy. N°1)"
             self.kpi_last.set_data(
-                fmt_money(last["PRIX_EFFECTIF"]),
-                f"{last['NOM_TIERS']} le {fmt_date(last['DATE_DOC'])}\n{badge}",
+                fmt_price(last["PRIX_EFFECTIF"], with_unit=True),
+                f"{last['NOM_TIERS']} le {fmt_date(last['DATE_DOC'])} ({fmt_palier(last['QTE_TOTALE'], last['QTE_UG'])})\n{badge}",
                 color,
             )
         else:
@@ -603,107 +771,51 @@ class TabProduct(QWidget):
 
         self._render_suppliers()
         self._render_history()
-        self.price_chart.set_history(hist, info["DESIGNATION"])
-        self._run_simulator()
+        self.price_chart.set_history(hist, info["DESIGNATION"], last_ppa=info.get("LAST_PPA", 0.0))
+        self.simulator.set_history(hist, self._exclude_suspects)
 
     def _render_suppliers(self) -> None:
         sups = self._current_suppliers
         scores = {}
         if self._date_debut and self._date_fin and sups:
             scores = compute_product_supplier_scores(sups, self._date_debut, self._date_fin)
-
-        self.tbl_suppliers.setSortingEnabled(False)
-        self.tbl_suppliers.blockSignals(True)
-        self.tbl_suppliers.setRowCount(len(sups))
-
-        best_bg = QColor("#1f3a2e")
-        warn_fg = QColor(WARNING)
-        danger_fg = QColor(DANGER)
-        best_fg = QColor(SUCCESS)
-
-        for r, s in enumerate(sups):
+        for s in sups:
             sc_tuple = scores.get(s["CODE_TIERS"])
-            sc_val = sc_tuple[0] if sc_tuple else None
-            s["SCORE"] = sc_val
+            s["SCORE"] = sc_tuple[0] if sc_tuple else None
+            s["SCORE_SUBS"] = sc_tuple[1] if sc_tuple else None
 
-            palier = fmt_palier(s["MIN_QTE"], s["MIN_UG"])
-            vol = fmt_palier(s["QTE_TOTALE"], s["QTE_UG"])
-            gain_str = f"{s['GAIN_PPA_PCT']:.1f}%" if s["GAIN_PPA_PCT"] is not None else "—"
-            per_val = s["PEREMPTION_MOY_MOIS"]
-            per_str = f"{per_val:.1f} m" if per_val is not None else "—"
-            ecart_str = (
-                "N°1"
-                if s["RANG"] == 1
-                else f"+{fmt_money(s['ECART_VS_BEST_DA'], '')} ({s['ECART_VS_BEST_PCT']:+.1f}%)"
-            )
+        sel_model = self.tbl_suppliers.selectionModel()
+        sel_model.blockSignals(True)
+        self._sup_model.set_rows(sups)
+        sel_model.blockSignals(False)
+        self._update_score_banner(sups[0] if sups else None)
 
-            items = [
-                NumericTableItem(str(s["RANG"]), s["RANG"], Qt.AlignmentFlag.AlignCenter),
-                NumericTableItem(s["NOM_TIERS"], s["NOM_TIERS"].lower()),
-                NumericTableItem(f"{sc_val:.1f}" if sc_val is not None else "—", sc_val or 0.0, Qt.AlignmentFlag.AlignCenter),
-                NumericTableItem(fmt_money(s["PMP_EFFECTIF"]), s["PMP_EFFECTIF"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                NumericTableItem(fmt_money(s["MIN_PRIX"]), s["MIN_PRIX"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                NumericTableItem(palier, s["MIN_QTE"], Qt.AlignmentFlag.AlignCenter),
-                NumericTableItem(fmt_money(s["LAST_PRIX"]), s["LAST_PRIX"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                NumericTableItem(fmt_date(s["LAST_DATE"]), s["LAST_DATE"], Qt.AlignmentFlag.AlignCenter),
-                NumericTableItem(fmt_money(s["PU_BRUT_MOY"]), s["PU_BRUT_MOY"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                NumericTableItem(f"{s['PCT_UG_MOY']:.1f}%", s["PCT_UG_MOY"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                NumericTableItem(gain_str, s["GAIN_PPA_PCT"] if s["GAIN_PPA_PCT"] is not None else -999.0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                NumericTableItem(str(s["NB_ACHATS"]), s["NB_ACHATS"], Qt.AlignmentFlag.AlignCenter),
-                NumericTableItem(vol, s["QTE_TOTALE"], Qt.AlignmentFlag.AlignCenter),
-                NumericTableItem(per_str, per_val if per_val is not None else 999.0, Qt.AlignmentFlag.AlignCenter),
-                NumericTableItem(ecart_str, s["ECART_VS_BEST_DA"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-            ]
-            items[1].setData(Qt.ItemDataRole.UserRole, s["CODE_TIERS"])
-            if sc_tuple:
-                subs = sc_tuple[1]
-                items[2].setToolTip(
-                    " | ".join(
-                        f"{lbl}: {subs[k]:.0f}" if subs.get(k) is not None else f"{lbl}: n/d"
-                        for lbl, k in (
-                            ("Prix", "S_PRIX"),
-                            ("Péremp.", "S_PER"),
-                            ("UG", "S_UG"),
-                            ("Régul.", "S_REG"),
-                            ("Stab.", "S_STAB"),
-                        )
-                    )
-                )
-
-            for c, it in enumerate(items):
-                if s["RANG"] == 1:
-                    it.setBackground(best_bg)
-                    if c in (0, 1, 3, 14):
-                        it.setForeground(best_fg)
-                elif c == 14 and s["ECART_VS_BEST_PCT"] >= 5.0:
-                    it.setForeground(danger_fg)
-                elif c == 14 and s["ECART_VS_BEST_PCT"] > 0.5:
-                    it.setForeground(warn_fg)
-
-                if c == 13 and per_val is not None and per_val < 6.0:
-                    it.setForeground(danger_fg)
-                    it.setToolTip("Attention : péremption moyenne à réception inférieure à 6 mois")
-
-                self.tbl_suppliers.setItem(r, c, it)
-
-        self.tbl_suppliers.blockSignals(False)
-        self.tbl_suppliers.setSortingEnabled(True)
+    def _update_score_banner(self, sup: dict[str, Any] | None) -> None:
+        if not sup or sup.get("SCORE") is None:
+            self.lbl_score_detail.setText("")
+            return
+        sc_txt = f"{sup['SCORE']:.1f}".replace(".", ",")
+        self.lbl_score_detail.setText(
+            f"Détail du score {sup['NOM_TIERS']} ({sc_txt}/100)  —  {_format_score_subs(sup.get('SCORE_SUBS'))}"
+        )
 
     def _on_supplier_selected(self) -> None:
         rows = self.tbl_suppliers.selectionModel().selectedRows()
         if not rows:
             return
-        it = self.tbl_suppliers.item(rows[0].row(), 1)
-        if not it:
+        sup = self._sup_model.row_at(rows[0].row())
+        if not sup:
             return
-        self._selected_tiers = it.data(Qt.ItemDataRole.UserRole)
+        self._selected_tiers = sup["CODE_TIERS"]
         self.btn_all_tiers.setVisible(True)
+        self._update_score_banner(sup)
         self._render_history()
 
     def _clear_tiers_filter(self) -> None:
         self._selected_tiers = None
         self.btn_all_tiers.setVisible(False)
         self.tbl_suppliers.clearSelection()
+        self._update_score_banner(self._current_suppliers[0] if self._current_suppliers else None)
         self._render_history()
 
     def _render_history(self) -> None:
@@ -714,141 +826,8 @@ class TabProduct(QWidget):
             self.lbl_hist.setText(f"Historique des achats — Filtré sur : {nom} ({len(hist)} acte(s))")
         else:
             self.lbl_hist.setText(f"Historique détaillé des achats — Tous fournisseurs ({len(hist)} acte(s))")
+        self._hist_model.set_rows(hist)
 
-        self.tbl_history.setSortingEnabled(False)
-        self.tbl_history.setRowCount(len(hist))
-
-        ug_fg = QColor(SUCCESS)
-        warn_fg = QColor(DANGER)
-        sus_bg = QColor("#3d2226")
-
-        for r, h in enumerate(hist):
-            per_val = h["MOIS_PEREMPTION"]
-            per_m_str = f"{per_val:.1f} m" if per_val is not None else "—"
-            info_parts = []
-            if h.get("TAUX_RIST", 0.0) > 0:
-                info_parts.append(f"Rist {h['TAUX_RIST']:g}%")
-            if h["MAX_TAUX_TVA"] > 0:
-                info_parts.append(f"TVA {h['MAX_TAUX_TVA']:g}%")
-            info_str = " / ".join(info_parts) if info_parts else "—"
-            sus_str = h["MOTIF_SUSPECT"] if h.get("SUSPECT") else "—"
-
-            items = [
-                NumericTableItem(fmt_date(h["DATE_DOC"]), h["DATE_DOC"], Qt.AlignmentFlag.AlignCenter),
-                NumericTableItem(h["TYPE_DOC"], h["TYPE_DOC"], Qt.AlignmentFlag.AlignCenter),
-                NumericTableItem(h["NUM_DOC"], h["NUM_DOC"]),
-                NumericTableItem(h["NOM_TIERS"], h["NOM_TIERS"].lower()),
-                NumericTableItem(fmt_qty(h["QTE_TOTALE"]), h["QTE_TOTALE"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                NumericTableItem(fmt_qty(h["QTE_PAYEE"]), h["QTE_PAYEE"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                NumericTableItem(fmt_qty(h["QTE_UG"]), h["QTE_UG"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                NumericTableItem(f"{h['PCT_UG']:.1f}%", h["PCT_UG"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                NumericTableItem(fmt_money(h["PU_BRUT"]), h["PU_BRUT"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                NumericTableItem(fmt_money(h["PRIX_EFFECTIF"]), h["PRIX_EFFECTIF"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                NumericTableItem(fmt_money(h["PPA"]), h["PPA"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                NumericTableItem(fmt_date(h["DATE_PEREMPTION"]), h["DATE_PEREMPTION"], Qt.AlignmentFlag.AlignCenter),
-                NumericTableItem(per_m_str, per_val if per_val is not None else 999.0, Qt.AlignmentFlag.AlignCenter),
-                NumericTableItem(info_str, info_str, Qt.AlignmentFlag.AlignCenter),
-                NumericTableItem(sus_str, sus_str),
-            ]
-            for c, it in enumerate(items):
-                if h.get("SUSPECT"):
-                    it.setBackground(sus_bg)
-                    if c in (9, 14):
-                        it.setForeground(warn_fg)
-                elif c in (6, 7) and h["QTE_UG"] > 0:
-                    it.setForeground(ug_fg)
-                if c == 12 and per_val is not None and per_val < 6.0:
-                    it.setForeground(warn_fg)
-                self.tbl_history.setItem(r, c, it)
-
-        self.tbl_history.setSortingEnabled(True)
-
-    # ── Simulateur de quantité ──
-
-    def _run_simulator(self) -> None:
-        qty = self.spn_sim_qty.value()
-        sim = simulate_quantity(qty, self._current_history, exclude_suspects=self._exclude_suspects)
-        self._current_sim = sim
-
-        self.tbl_sim.setSortingEnabled(False)
-        self.tbl_sim.setRowCount(len(sim))
-        best_bg = QColor("#1f3a2e")
-        ok_fg = QColor(SUCCESS)
-        dim_fg = QColor(TEXT_DIM)
-        bad_fg = QColor(DANGER)
-
-        for r, item in enumerate(sim):
-            if item["ATTEINT"]:
-                rang_str = str(item["RANG"])
-                statut = f"Palier atteint : {fmt_palier(item['PALIER_QTE'], item['PALIER_UG'])}"
-                pu_str = fmt_money(item["PRIX_UNITAIRE"])
-                tot_str = fmt_money(item["COUT_TOTAL"])
-                ec_str = "N°1" if item["RANG"] == 1 else f"+{fmt_money(item['ECART_DA'], '')} ({item['ECART_PCT']:+.1f}%)"
-                dt_str = fmt_date(item["PALIER_DATE"])
-                sort_pu = item["PRIX_UNITAIRE"]
-                sort_tot = item["COUT_TOTAL"]
-                sort_ec = item["ECART_DA"]
-                sort_dt = item["PALIER_DATE"]
-            else:
-                rang_str = "—"
-                statut = (
-                    f"Palier non atteint (plus petit observé : "
-                    f"{fmt_palier(item['MIN_PALIER_QTE'], item['MIN_PALIER_UG'])} à {fmt_money(item['MIN_PALIER_PRIX'])})"
-                )
-                pu_str = "—"
-                tot_str = "—"
-                ec_str = "—"
-                dt_str = fmt_date(item["MIN_PALIER_DATE"])
-                sort_pu = 1e12
-                sort_tot = 1e12
-                sort_ec = 1e12
-                sort_dt = item["MIN_PALIER_DATE"]
-
-            cells = [
-                NumericTableItem(rang_str, item["RANG"] or 9999, Qt.AlignmentFlag.AlignCenter),
-                NumericTableItem(item["NOM_TIERS"], item["NOM_TIERS"].lower()),
-                NumericTableItem(statut, 0 if item["ATTEINT"] else 1),
-                NumericTableItem(pu_str, sort_pu, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                NumericTableItem(tot_str, sort_tot, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                NumericTableItem(ec_str, sort_ec, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                NumericTableItem(dt_str, sort_dt, Qt.AlignmentFlag.AlignCenter),
-            ]
-            cells[1].setData(Qt.ItemDataRole.UserRole, item["CODE_TIERS"])
-            for c, it in enumerate(cells):
-                if item.get("RANG") == 1:
-                    it.setBackground(best_bg)
-                    if c in (0, 1, 3, 4):
-                        it.setForeground(ok_fg)
-                elif not item["ATTEINT"]:
-                    it.setForeground(dim_fg)
-                elif c == 5 and (item["ECART_PCT"] or 0.0) >= 5.0:
-                    it.setForeground(bad_fg)
-                self.tbl_sim.setItem(r, c, it)
-
-        self.tbl_sim.setSortingEnabled(True)
-
-    def _on_add_default_order(self) -> None:
-        if not self._current_code:
-            return
-        code_tiers = self._current_suppliers[0]["CODE_TIERS"] if self._current_suppliers else ""
-        self.add_to_order_requested.emit(self._current_code, code_tiers, 0)
-
-    def _on_add_from_simulator(self) -> None:
-        if not self._current_code:
-            return
-        qty = self.spn_sim_qty.value()
-        rows = self.tbl_sim.selectionModel().selectedRows()
-        code_tiers = ""
-        if rows:
-            it = self.tbl_sim.item(rows[0].row(), 1)
-            if it:
-                code_tiers = it.data(Qt.ItemDataRole.UserRole) or ""
-        if not code_tiers and self._current_sim:
-            code_tiers = self._current_sim[0]["CODE_TIERS"]
-        self.add_to_order_requested.emit(self._current_code, code_tiers, qty)
-
-    def cleanup(self) -> None:
-        for w in [self._worker, *self._retired_workers]:
-            if w is not None and w.isRunning():
-                w.requestInterruption()
-                w.wait(1500)
+    def _on_simulator_add(self, code_tiers: str, qty: int) -> None:
+        if self._current_code:
+            self.add_to_order_requested.emit(self._current_code, code_tiers, qty)
