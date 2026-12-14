@@ -10,13 +10,15 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSpinBox,
@@ -32,6 +34,9 @@ from paths import app_data_dir
 import settings
 from ui.theme import (
     ACCENT,
+    BG_INPUT,
+    BORDER,
+    DANGER,
     KpiCard,
     NumericTableItem,
     SUCCESS,
@@ -45,6 +50,26 @@ from workers.query_worker import WorkerRunner
 
 def _order_file() -> Path:
     return app_data_dir() / "order_list.json"
+
+
+_BTN_ROW_DEL_STYLE = f"""
+QPushButton {{
+    background-color: transparent;
+    color: {TEXT_DIM};
+    border: 1px solid {BORDER};
+    border-radius: 4px;
+    padding: 0px;
+    font-weight: 700;
+}}
+QPushButton:hover {{
+    background-color: {DANGER};
+    color: #ffffff;
+    border-color: {DANGER};
+}}
+QPushButton:pressed {{
+    background-color: {BG_INPUT};
+}}
+"""
 
 
 class TabOrder(QWidget):
@@ -81,13 +106,17 @@ class TabOrder(QWidget):
         btn_recalc.clicked.connect(self._recalculate_quantities)
         bar.addWidget(btn_recalc)
 
-        btn_del = QPushButton("Supprimer")
-        btn_del.clicked.connect(self._remove_selected)
-        bar.addWidget(btn_del)
+        self.btn_del = QPushButton("Supprimer")
+        self.btn_del.setToolTip("Supprimer la ou les lignes sélectionnées (touche Suppr)")
+        self.btn_del.setEnabled(False)
+        self.btn_del.clicked.connect(self._remove_selected)
+        bar.addWidget(self.btn_del)
 
-        btn_clear = QPushButton("Vider")
-        btn_clear.clicked.connect(self._clear_all)
-        bar.addWidget(btn_clear)
+        self.btn_clear = QPushButton("Vider")
+        self.btn_clear.setToolTip("Vider toute la liste d'achat")
+        self.btn_clear.setEnabled(False)
+        self.btn_clear.clicked.connect(self._clear_all)
+        bar.addWidget(self.btn_clear)
 
         bar.addStretch()
 
@@ -120,17 +149,27 @@ class TabOrder(QWidget):
             "Stock",
             "Vente/j",
             "Couv. (j)",
+            "Suppr.",
         ]
         self.tbl_lines = QTableWidget(0, len(cols_l))
         self.tbl_lines.setHorizontalHeaderLabels(cols_l)
         self.tbl_lines.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.tbl_lines.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tbl_lines.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tbl_lines.setAlternatingRowColors(True)
         self.tbl_lines.verticalHeader().setVisible(False)
+        self.tbl_lines.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tbl_lines.customContextMenuRequested.connect(self._on_table_context_menu)
+
         hl = self.tbl_lines.horizontalHeader()
         hl.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        for idx, w in enumerate((80, 260, 195, 88, 112, 175, 112, 65, 70, 68)):
+        for idx, w in enumerate((80, 248, 190, 88, 112, 165, 112, 64, 68, 68, 48)):
             self.tbl_lines.setColumnWidth(idx, w)
+        hl.setSectionResizeMode(10, QHeaderView.ResizeMode.Fixed)
+
+        self._sc_del = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.tbl_lines)
+        self._sc_del.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._sc_del.activated.connect(self._remove_selected)
+
         self.v_split.addWidget(self.tbl_lines)
 
         rec_box = QWidget()
@@ -310,23 +349,65 @@ class TabOrder(QWidget):
         self._render_all()
         self._save_persisted()
 
-    def _remove_selected(self) -> None:
-        rows = self.tbl_lines.selectionModel().selectedRows()
-        if not rows:
+    def _find_line_index(self, code_produit: str) -> int:
+        for idx, ln in enumerate(self._lines):
+            if ln.get("CODE_PRODUIT") == code_produit:
+                return idx
+        return -1
+
+    def _remove_by_codes(self, codes: set[str], fallback_row: int | None = None) -> None:
+        if not codes:
             return
-        idx = rows[0].row()
-        if 0 <= idx < len(self._lines):
-            self._lines.pop(idx)
-            self._render_all()
-            self._save_persisted()
+        if fallback_row is None:
+            fallback_row = next(
+                (i for i, ln in enumerate(self._lines) if ln.get("CODE_PRODUIT") in codes),
+                0,
+            )
+        self._lines = [ln for ln in self._lines if ln.get("CODE_PRODUIT") not in codes]
+        self._render_all(selected_row=fallback_row)
+        self._save_persisted()
+
+    def _remove_selected(self) -> None:
+        if not self._lines:
+            return
+        sel_model = self.tbl_lines.selectionModel()
+        row_indices = {idx.row() for idx in sel_model.selectedRows()}
+        if not row_indices:
+            row_indices = {idx.row() for idx in sel_model.selectedIndexes()}
+        if not row_indices and self.tbl_lines.currentRow() >= 0:
+            row_indices = {self.tbl_lines.currentRow()}
+
+        valid_rows = sorted(r for r in row_indices if 0 <= r < len(self._lines))
+        if not valid_rows:
+            QMessageBox.information(
+                self,
+                "Liste d'achat",
+                "Sélectionnez d'abord une ligne à supprimer (ou cliquez sur ✕ à droite de la ligne).",
+            )
+            return
+
+        codes = {self._lines[r]["CODE_PRODUIT"] for r in valid_rows}
+        self._remove_by_codes(codes, fallback_row=valid_rows[0])
+
+    def _on_table_context_menu(self, pos) -> None:
+        row = self.tbl_lines.rowAt(pos.y())
+        if row < 0 or row >= len(self._lines):
+            return
+        if not self.tbl_lines.selectionModel().isRowSelected(row):
+            self.tbl_lines.selectRow(row)
+        menu = QMenu(self)
+        act_del = menu.addAction("Supprimer de la liste d'achat")
+        act_del.triggered.connect(self._remove_selected)
+        menu.exec(self.tbl_lines.viewport().mapToGlobal(pos))
 
     def _clear_all(self) -> None:
         self._lines.clear()
         self._render_all()
         self._save_persisted()
 
-    def _on_line_supplier_changed(self, row_idx: int, cmb: QComboBox) -> None:
-        if not (0 <= row_idx < len(self._lines)):
+    def _on_line_supplier_changed(self, code_produit: str, cmb: QComboBox) -> None:
+        row_idx = self._find_line_index(code_produit)
+        if row_idx < 0:
             return
         ln = self._lines[row_idx]
         ct = cmb.currentData()
@@ -340,11 +421,14 @@ class TabOrder(QWidget):
         ln["TOTAL_LIGNE"] = ln["PU_ESTIME"] * ln["QTE_CMD"]
         ln["ECONOMIE_EST"] = max(0.0, (ln["LAST_PRIX"] - ln["PU_ESTIME"]) * ln["QTE_CMD"])
         self._refresh_row_numbers(row_idx)
+        if not self.tbl_lines.selectionModel().isRowSelected(row_idx):
+            self.tbl_lines.selectRow(row_idx)
         self._render_recap_and_kpis()
         self._save_persisted()
 
-    def _on_line_qty_changed(self, row_idx: int, qty: int) -> None:
-        if not (0 <= row_idx < len(self._lines)):
+    def _on_line_qty_changed(self, code_produit: str, qty: int) -> None:
+        row_idx = self._find_line_index(code_produit)
+        if row_idx < 0:
             return
         ln = self._lines[row_idx]
         ln["QTE_CMD"] = qty
@@ -356,6 +440,8 @@ class TabOrder(QWidget):
         ln["TOTAL_LIGNE"] = ln["PU_ESTIME"] * qty
         ln["ECONOMIE_EST"] = max(0.0, (ln["LAST_PRIX"] - ln["PU_ESTIME"]) * qty)
         self._refresh_row_numbers(row_idx)
+        if not self.tbl_lines.selectionModel().isRowSelected(row_idx):
+            self.tbl_lines.selectRow(row_idx)
         self._render_recap_and_kpis()
         self._save_persisted()
 
@@ -367,11 +453,18 @@ class TabOrder(QWidget):
         it_tot.setText(fmt_amount(ln["TOTAL_LIGNE"]))
         it_tot.setToolTip(f"Exact : {fmt_price(ln['TOTAL_LIGNE'], with_unit=True)}")
 
-    def _render_all(self) -> None:
+    def _render_all(self, selected_row: int | None = None) -> None:
         align_r = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        self.tbl_lines.clearContents()
         self.tbl_lines.setRowCount(len(self._lines))
+
         for r, ln in enumerate(self._lines):
-            self.tbl_lines.setItem(r, 0, NumericTableItem(ln["CODE_PRODUIT"], ln["CODE_PRODUIT"]))
+            code = ln["CODE_PRODUIT"]
+            self.tbl_lines.setRowHeight(r, 32)
+
+            it_code = NumericTableItem(code, code)
+            it_code.setData(Qt.ItemDataRole.UserRole, code)
+            self.tbl_lines.setItem(r, 0, it_code)
             self.tbl_lines.setItem(r, 1, NumericTableItem(ln["DESIGNATION"], ln["DESIGNATION"].lower()))
 
             cmb = QComboBox()
@@ -383,13 +476,13 @@ class TabOrder(QWidget):
             elif ln["CODE_TIERS"]:
                 cmb.addItem(ln["NOM_TIERS"], ln["CODE_TIERS"])
                 cmb.setCurrentIndex(cmb.count() - 1)
-            cmb.currentIndexChanged.connect(lambda _i, row=r, w=cmb: self._on_line_supplier_changed(row, w))
+            cmb.currentIndexChanged.connect(lambda _i, c=code, w=cmb: self._on_line_supplier_changed(c, w))
             self.tbl_lines.setCellWidget(r, 2, cmb)
 
             spn = QSpinBox()
             spn.setRange(0, 100000)
             spn.setValue(int(ln["QTE_CMD"]))
-            spn.valueChanged.connect(lambda val, row=r: self._on_line_qty_changed(row, val))
+            spn.valueChanged.connect(lambda val, c=code: self._on_line_qty_changed(c, val))
             self.tbl_lines.setCellWidget(r, 3, spn)
 
             self.tbl_lines.setItem(r, 4, NumericTableItem(fmt_price(ln["PU_ESTIME"]), ln["PU_ESTIME"], align_r))
@@ -406,6 +499,27 @@ class TabOrder(QWidget):
                 NumericTableItem(f"{cov:.0f}" if cov is not None else "—", cov if cov is not None else 9e9, align_r),
             )
 
+            cell_wrap = QWidget()
+            c_lay = QHBoxLayout(cell_wrap)
+            c_lay.setContentsMargins(0, 0, 0, 0)
+            c_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            btn_row_del = QPushButton("✕")
+            btn_row_del.setFixedSize(28, 24)
+            btn_row_del.setToolTip(f"Supprimer {ln['DESIGNATION']}")
+            btn_row_del.setStyleSheet(_BTN_ROW_DEL_STYLE)
+            btn_row_del.clicked.connect(
+                lambda _checked=False, c=code: QTimer.singleShot(0, lambda cc=c: self._remove_by_codes({cc}))
+            )
+            c_lay.addWidget(btn_row_del)
+            self.tbl_lines.setCellWidget(r, 10, cell_wrap)
+
+        if self._lines:
+            target = min(max(selected_row if selected_row is not None else 0, 0), len(self._lines) - 1)
+            self.tbl_lines.selectRow(target)
+
+        has_lines = bool(self._lines)
+        self.btn_del.setEnabled(has_lines)
+        self.btn_clear.setEnabled(has_lines)
         self._render_recap_and_kpis()
 
     def _render_recap_and_kpis(self) -> None:

@@ -16,6 +16,7 @@ Usage : python tests/verify_all.py
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 import sys
@@ -47,7 +48,7 @@ def main() -> None:
         os.environ["BESTPRICE_DATA_DIR"] = tmp_data
 
         import openpyxl
-        from PyQt6.QtWidgets import QApplication, QHeaderView, QTableView
+        from PyQt6.QtWidgets import QApplication, QHeaderView, QPushButton, QTableView
 
         from analytics.order_calc import estimate_line_price, suggest_order_quantity
         from analytics.scoring import compute_supplier_scores, load_score_config
@@ -63,6 +64,7 @@ def main() -> None:
         )
         from ui.tab_alerts import TabAlerts
         from ui.tab_global import TabGlobal
+        from ui.tab_order import TabOrder
         from ui.tab_product import TabProduct
         from ui.tab_suppliers import TabSuppliers
         from ui.theme import QSS
@@ -236,7 +238,31 @@ def main() -> None:
         dt_chart = time.time() - t2
         check(dt_chart < 0.5, f"V8 Rendu graphique matplotlib (avec PPA & UG) en {dt_chart:.4f}s (< 0,5s)")
 
-        for w in (tg, tp, ta, ts):
+        # Non-régression suppression Liste d'achat (bouton Supprimer + bouton inline ✕)
+        to = TabOrder()
+        emitted_counts: list[int] = []
+        to.count_changed.connect(emitted_counts.append)
+        to._lines = [dict(x) for x in order_lines[:2]]
+        to._render_all()
+        to._save_persisted()
+        check(to.get_line_count() == 2 and len(to.tbl_lines.selectionModel().selectedRows()) == 1,
+              "V8 TabOrder : 2 lignes réelles chargées avec sélection auto de la 1re ligne")
+        to.btn_del.click()
+        app.processEvents()
+        order_json_path = os.path.join(tmp_data, "order_list.json")
+        saved_1 = json.loads(open(order_json_path, encoding="utf-8").read())
+        check(to.get_line_count() == 1 and len(saved_1) == 1,
+              "V8 TabOrder : bouton 'Supprimer' supprime immédiatement la ligne sélectionnée et persiste")
+        inline_del = to.tbl_lines.cellWidget(0, 10).findChild(QPushButton)
+        check(inline_del is not None, "V8 TabOrder : bouton inline '✕' présent sur la ligne")
+        inline_del.click()
+        app.processEvents()
+        saved_0 = json.loads(open(order_json_path, encoding="utf-8").read())
+        check(to.get_line_count() == 0 and to.get_active_count() == 0 and saved_0 == [] and emitted_counts[-1] == 0,
+              "V8 TabOrder : bouton '✕' supprime le dernier produit (count_changed=0, order_list.json=[])")
+        to.cleanup()
+
+        for w in (tg, tp, ta, ts, to):
             w.close()
             w.deleteLater()
         app.processEvents()
