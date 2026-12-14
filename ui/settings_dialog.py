@@ -1,0 +1,165 @@
+"""
+Dialogue de configuration des paramètres métier :
+- Poids du score fournisseur (total 100 %)
+- Seuils des composantes du score
+- Seuil d'alerte hausse de prix (%) et couverture cible (jours)
+"""
+from __future__ import annotations
+
+from PyQt6.QtWidgets import (
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QVBoxLayout,
+)
+
+import settings
+from ui.theme import DANGER, SUCCESS
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Paramètres Score & Décision — BestPrice")
+        self.setMinimumWidth(460)
+        self._build_ui()
+        self._load_values()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+
+        # Groupe 1 : Poids du score fournisseur
+        grp_w = QGroupBox("Pondération du score fournisseur (somme = 100 %)")
+        fw = QFormLayout(grp_w)
+        self.spn_w_prix = self._mk_int_spin(0, 100, " %")
+        self.spn_w_per = self._mk_int_spin(0, 100, " %")
+        self.spn_w_ug = self._mk_int_spin(0, 100, " %")
+        self.spn_w_reg = self._mk_int_spin(0, 100, " %")
+        self.spn_w_stab = self._mk_int_spin(0, 100, " %")
+        for s in (self.spn_w_prix, self.spn_w_per, self.spn_w_ug, self.spn_w_reg, self.spn_w_stab):
+            s.valueChanged.connect(self._update_sum_label)
+
+        fw.addRow("Prix (écart au meilleur PMP) :", self.spn_w_prix)
+        fw.addRow("Péremption moyenne :", self.spn_w_per)
+        fw.addRow("Bonus UG moyen :", self.spn_w_ug)
+        fw.addRow("Régularité (mois actifs / récence) :", self.spn_w_reg)
+        fw.addRow("Stabilité des prix (CV) :", self.spn_w_stab)
+        self.lbl_sum = QLabel("Total : 100 %")
+        fw.addRow("", self.lbl_sum)
+        root.addWidget(grp_w)
+
+        # Groupe 2 : Seuils de normalisation du score
+        grp_s = QGroupBox("Seuils des composantes du score")
+        fs = QFormLayout(grp_s)
+        self.spn_prix_max = self._mk_dbl_spin(1.0, 200.0, 1, " %")
+        self.spn_per_min = self._mk_dbl_spin(0.0, 36.0, 1, " mois")
+        self.spn_per_max = self._mk_dbl_spin(1.0, 60.0, 1, " mois")
+        self.spn_ug_full = self._mk_dbl_spin(1.0, 100.0, 1, " %")
+        self.spn_cv_max = self._mk_dbl_spin(1.0, 100.0, 1, " %")
+        fs.addRow("Écart de prix donnant score 0 :", self.spn_prix_max)
+        fs.addRow("Péremption donnant score 0 :", self.spn_per_min)
+        fs.addRow("Péremption donnant score 100 :", self.spn_per_max)
+        fs.addRow("Taux UG donnant score 100 :", self.spn_ug_full)
+        fs.addRow("Instabilité CV donnant score 0 :", self.spn_cv_max)
+        root.addWidget(grp_s)
+
+        # Groupe 3 : Alertes & Liste d'achat
+        grp_m = QGroupBox("Alertes & Liste d'achat")
+        fm = QFormLayout(grp_m)
+        self.spn_hausse = self._mk_dbl_spin(0.5, 100.0, 1, " %")
+        self.spn_couv = self._mk_int_spin(1, 180, " jours")
+        fm.addRow("Seuil alerte hausse de prix :", self.spn_hausse)
+        fm.addRow("Couverture cible par défaut :", self.spn_couv)
+        root.addWidget(grp_m)
+
+        btn_row = QHBoxLayout()
+        btn_reset = QPushButton("Réinitialiser par défaut")
+        btn_reset.clicked.connect(self._on_reset)
+        btn_row.addWidget(btn_reset)
+        btn_row.addStretch()
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        btn_row.addWidget(buttons)
+        root.addLayout(btn_row)
+
+    @staticmethod
+    def _mk_int_spin(mn: int, mx: int, suffix: str) -> QSpinBox:
+        sp = QSpinBox()
+        sp.setRange(mn, mx)
+        sp.setSuffix(suffix)
+        return sp
+
+    @staticmethod
+    def _mk_dbl_spin(mn: float, mx: float, dec: int, suffix: str) -> QDoubleSpinBox:
+        sp = QDoubleSpinBox()
+        sp.setRange(mn, mx)
+        sp.setDecimals(dec)
+        sp.setSuffix(suffix)
+        return sp
+
+    def _load_values(self, defaults_only: bool = False) -> None:
+        g = (lambda k: settings.DEFAULTS[k]) if defaults_only else settings.get
+        self.spn_w_prix.setValue(int(g("score/w_prix")))
+        self.spn_w_per.setValue(int(g("score/w_per")))
+        self.spn_w_ug.setValue(int(g("score/w_ug")))
+        self.spn_w_reg.setValue(int(g("score/w_reg")))
+        self.spn_w_stab.setValue(int(g("score/w_stab")))
+        self.spn_prix_max.setValue(float(g("score/prix_max")))
+        self.spn_per_min.setValue(float(g("score/per_min")))
+        self.spn_per_max.setValue(float(g("score/per_max")))
+        self.spn_ug_full.setValue(float(g("score/ug_full")))
+        self.spn_cv_max.setValue(float(g("score/cv_max")))
+        self.spn_hausse.setValue(float(g("alerts/seuil_hausse")))
+        self.spn_couv.setValue(int(g("order/couverture_cible")))
+        self._update_sum_label()
+
+    def _weight_sum(self) -> int:
+        return (
+            self.spn_w_prix.value()
+            + self.spn_w_per.value()
+            + self.spn_w_ug.value()
+            + self.spn_w_reg.value()
+            + self.spn_w_stab.value()
+        )
+
+    def _update_sum_label(self) -> None:
+        tot = self._weight_sum()
+        color = SUCCESS if tot == 100 else DANGER
+        self.lbl_sum.setStyleSheet(f"color: {color}; font-weight: 700;")
+        self.lbl_sum.setText(f"Total des poids : {tot} %" + ("" if tot == 100 else " (doit faire 100 %)"))
+
+    def _on_reset(self) -> None:
+        self._load_values(defaults_only=True)
+
+    def _on_accept(self) -> None:
+        if self._weight_sum() != 100:
+            QMessageBox.warning(self, "Pondération invalide", "La somme des 5 poids doit être égale à 100 %.")
+            return
+        if self.spn_per_max.value() <= self.spn_per_min.value():
+            QMessageBox.warning(self, "Seuils péremption invalides", "La péremption max doit être supérieure à la péremption min.")
+            return
+
+        settings.set("score/w_prix", self.spn_w_prix.value())
+        settings.set("score/w_per", self.spn_w_per.value())
+        settings.set("score/w_ug", self.spn_w_ug.value())
+        settings.set("score/w_reg", self.spn_w_reg.value())
+        settings.set("score/w_stab", self.spn_w_stab.value())
+        settings.set("score/prix_max", self.spn_prix_max.value())
+        settings.set("score/per_min", self.spn_per_min.value())
+        settings.set("score/per_max", self.spn_per_max.value())
+        settings.set("score/ug_full", self.spn_ug_full.value())
+        settings.set("score/cv_max", self.spn_cv_max.value())
+        settings.set("alerts/seuil_hausse", self.spn_hausse.value())
+        settings.set("order/couverture_cible", self.spn_couv.value())
+        self.accept()
